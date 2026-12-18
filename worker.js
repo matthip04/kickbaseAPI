@@ -1106,7 +1106,7 @@ function parseNews(html, now) {
     const text = decode(m[4]);
     let it = items.get(url);
     if (!it) {
-      it = { url, slug: m[1], title: '', at: null };
+      it = { url, slug: m[1], title: '', at: null, when: '', n: Number((/-(\d+)$/.exec(m[3]) || [])[1]) || 0 };
       items.set(url, it);
     }
     // längster Linktext ist die Überschrift (der kürzere ist der Spielername)
@@ -1114,26 +1114,38 @@ function parseNews(html, now) {
     if (!it.at) {
       const tail = html.slice(m.index, m.index + 1500);
       const t = /<small class="float-start">([^<]{2,40})<\/small>/.exec(tail);
-      if (t) it.at = agoToIso(t[1], now);
+      if (t) {
+        it.at = agoToIso(t[1], now);
+        it.when = t[1].trim();
+      }
     }
   }
   return [...items.values()].filter((x) => x.title.length > 8);
 }
 
 function newsAll() {
-  return background('news', 10 * 60000, async () => {
+  return background('news', 15 * 60000, async () => {
     const now = Date.now();
-    const pages = ['/bundesliga-news/uebersicht/', '/bundesliga-news/uebersicht/2/', '/bundesliga-news/uebersicht/3/', '/bundesliga-news/uebersicht/4/'];
-    const all = [];
-    const seen = new Set();
-    for (const p of pages) {
+    // Übersicht (neueste) + News-Seite jedes Vereins (je ca. 15 Meldungen der letzten Tage)
+    const plan = await liGet('/bundesliga/spieltage/');
+    const teams = [...new Set([...plan.matchAll(/\/bundesliga\/team\/([a-z0-9-]+)\/(\d+)\//g)].map((m) => m[1] + '/' + m[2]))];
+    const pages = ['/bundesliga-news/uebersicht/'].concat(teams.map((t) => '/' + t + '/verein/news/'));
+    const byUrl = new Map();
+    let ok = 0;
+    await mapLimit(pages, 4, async (p) => {
       try {
-        for (const it of parseNews(await liGet(p), now)) if (!seen.has(it.url)) seen.add(it.url), all.push(it);
+        for (const it of parseNews(await liGet(p), now)) {
+          const old = byUrl.get(it.url);
+          if (!old || (!old.at && it.at)) byUrl.set(it.url, it);
+        }
+        ok++;
       } catch (e) {
-        if (!all.length) throw e;
+        console.error('[ligainsider] ' + p + ': ' + e.message);
       }
-    }
-    return { items: all, at: new Date(now).toISOString() };
+    });
+    if (!ok) throw new Error('Keine News-Seite geladen');
+    const items = [...byUrl.values()].sort((a, b) => b.n - a.n);
+    return { items, at: new Date(now).toISOString() };
   }, 9000);
 }
 
@@ -1167,6 +1179,7 @@ async function news(kb, env) {
         title: x.title,
         url: x.url,
         at: x.at,
+        when: x.when || null,
         player: ((n.first ? n.first + ' ' : '') + n.last).trim() || (meta[id] && meta[id].name) || '',
         playerId: id,
         pos: POS[meta[id] && meta[id].pos] || null,
@@ -1954,7 +1967,7 @@ body.egg-open{overflow:hidden}
       return '<li><a href="' + esc(it.url) + '" target="_blank" rel="noopener noreferrer">' + esc(it.title) + '</a>' +
         '<span class="nm"><span class="who">' + esc(it.player) + (it.pos ? ' · ' + esc(it.pos) : '') + '</span>' +
         (it.managers || []).map(function (m) { return '<span class="mg">' + esc(m) + '</span>'; }).join('') +
-        (it.at ? '<span>' + esc(ago(it.at)) + '</span>' : '') + '</span></li>';
+        ((it.at && ago(it.at)) || it.when ? '<span>' + esc((it.at && ago(it.at)) || it.when) + '</span>' : '') + '</span></li>';
     }).join('');
   }
 
