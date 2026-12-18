@@ -58,7 +58,7 @@ function cached(key, ttl, fn) {
     .then(fn)
     .then(
       (val) => {
-        memo.set(key, { val, exp: Date.now() + (typeof ttl === 'function' ? ttl(val) : ttl) });
+        memo.set(key, { val, at: Date.now(), exp: Date.now() + (typeof ttl === 'function' ? ttl(val) : ttl) });
         return val;
       },
       (err) => {
@@ -69,6 +69,12 @@ function cached(key, ttl, fn) {
   memo.set(key, { pending });
   if (memo.size > 5000) for (const [k, v] of memo) if (!v.pending && v.exp < now) memo.delete(k);
   return pending;
+}
+
+// "Jetzt aktualisieren": Cache-Eintrag verwerfen, wenn er älter als ms ist (Mindestabstand schützt Kickbase vor Dauerklicks)
+function dropIfOlder(key, ms) {
+  const hit = memo.get(key);
+  if (hit && !hit.pending && hit.at && Date.now() - hit.at > ms) memo.delete(key);
 }
 
 function isFresh(key) {
@@ -436,6 +442,10 @@ async function playersEndpoint(kb, env, url) {
   // damit niemand über deinen Account beliebige Abfragen auslösen kann.
   const ov = await overview(kb, env, url.searchParams.get('day'));
   const allowed = ids.filter((id) => ov.players[id]);
+  if (url.searchParams.get('fresh') === '1') {
+    const league = await getLeague(kb, env);
+    for (const id of allowed) dropIfOlder(pcKey(league, ov.day, id), 5000);
+  }
   return { day: ov.day, players: await livePlayers(kb, env, allowed, ov.day), updatedAt: new Date().toISOString() };
 }
 
@@ -1413,6 +1423,12 @@ export default {
         case '/api/live':
           return json(await liveAll(kb, env, day));
         case '/api/overview':
+          if (url.searchParams.get('fresh') === '1') {
+            const lg = await getLeague(kb, env);
+            dropIfOlder('md:' + lg.cid, 5000);
+            const d = parseDay(day);
+            for (const k of memo.keys()) if (k.startsWith('rk:' + lg.id + ':') && (!d || k.endsWith(':' + d))) dropIfOlder(k, 5000);
+          }
           return json(await overview(kb, env, day));
         case '/api/players':
           return json(await playersEndpoint(kb, env, url));
@@ -1873,7 +1889,9 @@ body.egg-open{overflow:hidden}
     clearTimeout(S.timer);
     var gen = S.gen;
     document.body.classList.add('busy');
-    api('/api/overview', { day: S.day }).then(function (ov) {
+    var fresh = S.fresh ? 1 : null;
+    S.fresh = false;
+    api('/api/overview', { day: S.day, fresh: fresh }).then(function (ov) {
       if (gen !== S.gen) return;
       if (!S.ov || S.ov.day !== ov.day || S.ov.league.id !== ov.league.id) { S.live = {}; S.at = {}; S.shown = {}; }
       S.ov = ov;
@@ -1882,7 +1900,7 @@ body.egg-open{overflow:hidden}
         S.init = true;
       }
       render(false);
-      return loadPlayers(due(ov, force), ov.day, gen);
+      return loadPlayers(due(ov, force), ov.day, gen, fresh);
     }).then(function () {
       if (gen === S.gen) { S.okAt = new Date(); S.err = ''; }
     }).catch(function (e) {
@@ -1917,14 +1935,14 @@ body.egg-open{overflow:hidden}
     return live.concat(rest);
   }
 
-  function loadPlayers(ids, day, gen) {
+  function loadPlayers(ids, day, gen, fresh) {
     if (!ids.length) return Promise.resolve();
     var size = (S.ov && S.ov.batch) || 30, chunks = [], i = 0, failed = '';
     for (var k = 0; k < ids.length; k += size) chunks.push(ids.slice(k, k + size));
     function next() {
       if (i >= chunks.length || gen !== S.gen) return Promise.resolve();
       var chunk = chunks[i++];
-      return api('/api/players', { ids: chunk.join(','), day: day }).then(function (r) {
+      return api('/api/players', { ids: chunk.join(','), day: day, fresh: fresh }).then(function (r) {
         if (gen !== S.gen) return;
         var now = Date.now(), got = r.players || {};
         Object.keys(got).forEach(function (id) { S.live[id] = got[id]; S.at[id] = now; });
@@ -2490,7 +2508,7 @@ body.egg-open{overflow:hidden}
     if (el.id === 'tab-table') return setTab('table');
     if (el.id === 'tab-ticker') return setTab('ticker');
     if (el.id === 'tab-news') return setTab('news');
-    if (el.id === 'status') { if (S.tab === 'news') loadNews(true); if (S.tab === 'table') loadValues(true); return refresh(true); }
+    if (el.id === 'status') { S.fresh = true; $('stamp').textContent = 'Aktualisiere …'; if (S.tab === 'news') loadNews(true); if (S.tab === 'table') loadValues(true); return refresh(true); }
     if ((el.id === 'prev' || el.id === 'next') && S.ov) {
       S.day = S.ov.day + (el.id === 'prev' ? -1 : 1);
       S.gen++;
