@@ -403,7 +403,13 @@ async function livePlayers(kb, env, ids, day) {
     try {
       const pc = await cached(
         pcKey(league, day, id),
-        (v) => (v && Number(v.mst) === 2 ? 5 * 60000 : 20000),
+        // Nach Abpfiff bucht Kickbase noch Boni (Sieg, Zu Null) und Korrekturen nach –
+        // deshalb in den ersten 4 Std. nach Anstoß weiter kurz cachen, erst danach länger.
+        (v) => {
+          if (!v || Number(v.mst) !== 2) return 20000;
+          const ko = Date.parse(v.md || '');
+          return ko && Date.now() - ko < 4 * 3600000 ? 30000 : 5 * 60000;
+        },
         () => kb.get('/v4/competitions/' + league.cid + '/playercenter/' + encodeURIComponent(id), { dayNumber: day, leagueId: league.id }),
       );
       players[id] = normPlayer(id, pc, names);
@@ -1903,7 +1909,9 @@ body.egg-open{overflow:hidden}
         return;
       }
       if (st === 'live') { if (force || age > 20000) live.push(id); return; }
-      if (!prev || prev.error || force || prev.state === 'live' || age > 600000) { rest.push(id); return; }
+      // Kurz nach Abpfiff kommen noch Boni und Korrekturen → 4 Std. nach Anstoß minütlich nachladen
+      var recent = m && Date.parse(m.kickoff || '') && now - Date.parse(m.kickoff) < 4 * 3600000;
+      if (!prev || prev.error || force || prev.state === 'live' || age > (recent ? 60000 : 600000)) { rest.push(id); return; }
       if (prev.state === 'upcoming' && prev.kickoff && Date.parse(prev.kickoff) <= now) rest.push(id);
     });
     return live.concat(rest);
@@ -1933,6 +1941,7 @@ body.egg-open{overflow:hidden}
     var hot = S.ov.matches.some(function (m) {
       if (m.state === 'live') return true;
       var ko = Date.parse(m.kickoff || '');
+      if (m.state === 'done' && ko && now - ko < 4 * 3600000) return true;
       return m.state === 'upcoming' && ko && ko - now < 15 * 60000 && now - ko < 3 * 3600000;
     });
     var wait = DEMO ? 60000 : S.err ? 60000 : hot ? 30000 : 300000;
