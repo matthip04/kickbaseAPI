@@ -872,6 +872,8 @@ async function market(kb, env) {
         id: String(p.i),
         name: [p.fn, p.n].filter(Boolean).join(' ').trim(),
         short: String(p.n || p.fn || '').trim(),
+        first: String(p.fn || '').trim(),
+        last: String(p.n || '').trim(),
         pos: POS[Number(p.pos)] || null,
         teamId: str(p.tid),
         price: num(p.prc),
@@ -884,6 +886,26 @@ async function market(kb, env) {
         seller: p.u && names[String(p.u)] ? names[String(p.u)] : null,
       }))
       .sort((a, b) => b.offers - a.offers || String(a.ends).localeCompare(String(b.ends)));
+    // Marktwert-Änderung gestern / vorgestern (letzte zwei Tagesupdates) + Startelf-Prognose
+    await mapLimit(players, 4, async (p) => {
+      try {
+        const h = await mvHistory(kb, league, p.id);
+        const v = h.map((x) => x[1]);
+        const k = v.length;
+        p.change1 = k >= 2 ? v[k - 1] - v[k - 2] : null;
+        p.change2 = k >= 3 ? v[k - 2] - v[k - 3] : null;
+      } catch (e) {
+        p.change1 = p.change2 = null;
+      }
+    });
+    try {
+      const names = {};
+      for (const p of players) names[p.id] = { first: p.first, last: p.last };
+      const li = await insiderByNames(names);
+      for (const p of players) p.s11 = li[p.id] ? li[p.id].s11 : null;
+    } catch (e) {
+      console.error('[market] s11: ' + e.message);
+    }
     return { players, updatedAt: new Date().toISOString() };
   });
 }
@@ -1054,7 +1076,7 @@ function lineupsAll() {
     await mapLimit(teams, 4, async (t) => {
       try {
         const page = await liGet('/' + t + '/');
-        for (const m of page.matchAll(/href="\/([a-z0-9-]+)_(\d+)\/"/g)) known[m[1]] = 1;
+        for (const m of page.matchAll(/href="\/([a-z0-9-]+)_(\d+)\/"/g)) known[m[1]] = m[2];
         Object.assign(players, parseLineup(page));
         ok++;
       } catch (e) {
@@ -1062,7 +1084,7 @@ function lineupsAll() {
       }
     });
     if (!ok) throw new Error('Keine Aufstellung geladen');
-    return { players, known: Object.keys(known), teams: ok, at: new Date().toISOString() };
+    return { players, known: Object.keys(known), ids: known, teams: ok, at: new Date().toISOString() };
   }, 4000);
 }
 
@@ -1083,6 +1105,40 @@ async function insiderLineups(kb, league, ids, meta) {
     console.error('[ligainsider] lineups: ' + e.message);
     return {};
   }
+}
+
+// Startelf-Prognose + LigaInsider-Slug für Spieler mit bekanntem Vor-/Nachnamen
+async function insiderByNames(names) {
+  const li = await lineupsAll();
+  if (!li) return {};
+  const find = finder([...new Set(Object.keys(li.players).concat(li.known))]);
+  const out = {};
+  for (const id in names) {
+    const slug = find(names[id]);
+    if (slug) out[id] = { s11: li.players[slug] || 'raus', slug, liId: li.ids ? li.ids[slug] : null };
+  }
+  return out;
+}
+
+async function playerNews(kb, env, url) {
+  const pid = String(url.searchParams.get('id') || '');
+  if (!/^\w{1,24}$/.test(pid)) throw new HttpError(400, 'id fehlt');
+  const league = await getLeague(kb, env);
+  const [mk, ov] = await Promise.all([market(kb, env), overview(kb, env, null)]);
+  const mp = mk.players.find((p) => p.id === pid);
+  if (!mp && !ov.players[pid]) throw new HttpError(404, 'Spieler nicht in dieser Liga.');
+  const n = mp ? { first: mp.first, last: mp.last } : await fullName(kb, league, pid);
+  const hit = (await insiderByNames({ [pid]: n }))[pid];
+  if (!hit || !hit.liId) return { items: [], found: false };
+  const path = '/' + hit.slug + '_' + hit.liId + '/';
+  const items = await cached('pn:' + path, 30 * 60000, async () =>
+    parseNews(await liGet(path), Date.now())
+      .filter((x) => x.slug === hit.slug)
+      .sort((a, b) => b.n - a.n)
+      .slice(0, 8)
+      .map((x) => ({ title: x.title, url: x.url, at: x.at, when: x.when || null })),
+  );
+  return { items, found: true, page: LI + path };
 }
 
 function agoToIso(txt, now) {
@@ -1357,6 +1413,8 @@ export default {
           return json(await managerFile(kb, env, url));
         case '/api/news':
           return json(await news(kb, env));
+        case '/api/playernews':
+          return json(await playerNews(kb, env, url));
         case '/api/values': {
           const v = await values(kb, env);
           return json(v || { managers: [], ready: false });
@@ -1586,6 +1644,21 @@ body.egg-open{overflow:hidden}
 .egg-tx li span:last-child{font-weight:700;white-space:nowrap}
 .egg-facts{margin-top:12px}
 .egg-tx.mk li{grid-template-columns:34px 1fr auto}
+.egg-tx.mk li.mk-item{display:block;padding:0}
+.mk-row{border:0;background:none;cursor:pointer;width:100%;text-align:left;display:grid;grid-template-columns:34px 1fr auto;gap:8px;align-items:center;padding:9px 0;font-size:14px}
+.mk-row .s11{margin-top:3px}
+.s11.none{color:var(--muted);font-weight:600}
+.mk-tr{display:block;font-size:12px;color:var(--muted);margin-top:2px}
+.mk-tr b.plus{color:var(--plus)}
+.mk-tr b.minus{color:var(--minus)}
+.mk-news{padding:0 0 12px 42px;font-size:13px;color:var(--muted)}
+.mk-news ul{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+.egg-tx.mk .mk-news li{display:block;padding:0;border:0}
+.mk-tr b{white-space:nowrap}
+.mk-row .s11{display:flex;width:max-content}
+.mk-news a{color:var(--ink);font-weight:600;text-decoration:none}
+.mk-news a:hover{text-decoration:underline}
+.mk-news small{display:block;font-size:12px;color:var(--muted)}
 .mk-n{font-family:"Doto","Archivo",monospace;font-weight:900;font-size:22px;color:var(--muted);text-align:center}
 .mk-n.hot{color:var(--live)}
 .mk-p{text-align:right;font-weight:700;white-space:nowrap}
@@ -1661,7 +1734,7 @@ body.egg-open{overflow:hidden}
     'in': ['↑', 'Eingewechselt'], out: ['↓', 'Ausgewechselt']
   };
   var S = { day: Number(Q.get('day')) || null, ov: null, live: {}, at: {}, openM: {}, openP: {}, shown: {},
-    tab: 'table', sumP: {}, vals: null, valAt: 0, valBusy: false, news: null, newsAt: 0, newsBusy: false, busy: false, again: false, timer: 0, okAt: null, err: '', gen: 0, init: false };
+    tab: 'table', sumP: {}, mk: null, mkOpen: {}, mkNews: {}, vals: null, valAt: 0, valBusy: false, news: null, newsAt: 0, newsBusy: false, busy: false, again: false, timer: 0, okAt: null, err: '', gen: 0, init: false };
   var Demo = DEMO ? makeDemo() : null;
 
   function $(id) { return document.getElementById(id); }
@@ -2149,7 +2222,7 @@ body.egg-open{overflow:hidden}
 
   // ---------------------------------------------------------- 🥚 5 Sekunden auf einen Manager drücken
 
-  var HOLD = 5000;
+  var HOLD = 5000, HOLD_LEAGUE = 3000;
   function money(n) {
     if (n == null || isNaN(n)) return '–';
     var a = Math.abs(n), s = n < 0 ? '−' : '';
@@ -2178,7 +2251,7 @@ body.egg-open{overflow:hidden}
         pressEnd(true);
         if (navigator.vibrate) { try { navigator.vibrate([30, 40, 60]); } catch (_) {} }
         if (id) openEgg(id); else openMarket();
-      }, HOLD)
+      }, el.dataset.m ? HOLD : HOLD_LEAGUE)
     };
   });
   document.addEventListener('pointermove', function (e) {
@@ -2203,17 +2276,46 @@ body.egg-open{overflow:hidden}
     var h = Math.floor(ms / 3600000), m = Math.floor((ms % 3600000) / 60000);
     return h >= 24 ? 'noch ' + Math.floor(h / 24) + ' T ' + (h % 24) + ' Std' : h ? 'noch ' + h + ' Std ' + m + ' Min' : 'noch ' + m + ' Min';
   }
+  function euroDelta(n) {
+    if (n == null || isNaN(n)) return '–';
+    return (n > 0 ? '+' : n < 0 ? '−' : '±') + Math.abs(Math.round(n)).toLocaleString('de-DE') + ' €';
+  }
+  function trendCls(n) { return n > 0 ? 'plus' : n < 0 ? 'minus' : ''; }
   function renderMarket(mk) {
+    if (mk) S.mk = mk;
+    mk = S.mk || { players: [] };
     var list = mk.players || [];
     var withBids = list.filter(function (p) { return p.offers > 0; }).length;
     $('egg-body').innerHTML =
       '<p class="egg-note">' + list.length + ' Spieler auf dem Markt, ' + withBids + ' davon mit Geboten. ' +
-      'Wer bietet und wie viel, verrät Kickbase nicht.</p>' +
+      'Wer bietet und wie viel, verrät Kickbase nicht. Tippe auf einen Spieler für seine News.</p>' +
       (list.length ? '<ol class="egg-tx mk">' + list.map(function (p) {
-        return '<li><span class="mk-n' + (p.offers ? ' hot' : '') + '">' + p.offers + '</span>' +
-          '<span class="tx-n">' + esc(p.name) + '<small>' + [p.pos, p.seller ? 'von ' + esc(p.seller) : null, left(p.ends)].filter(Boolean).join(', ') + '</small></span>' +
-          '<span class="mk-p">' + money(p.price) + '<small>' + (p.offers === 1 ? '1 Gebot' : p.offers + ' Gebote') + '</small></span></li>';
+        var open = !!S.mkOpen[p.id];
+        var chip = S11[p.s11] ? '<span class="s11 ' + S11[p.s11][1] + '">' + S11[p.s11][0] + '</span>' : '<span class="s11 none">Prognose: keine Angabe</span>';
+        var news = '';
+        if (open) {
+          var n = S.mkNews[p.id];
+          news = '<div class="mk-news">' + (!n ? 'Lädt News …' : n.error ? esc(n.error) : !n.items.length
+            ? 'Keine aktuellen LigaInsider-News zu diesem Spieler.'
+            : '<ul>' + n.items.map(function (it) {
+                return '<li><a href="' + esc(it.url) + '" target="_blank" rel="noopener noreferrer">' + esc(it.title) + '</a>' +
+                  (it.at || it.when ? '<small>' + esc((it.at && ago(it.at)) || it.when) + '</small>' : '') + '</li>';
+              }).join('') + '</ul>') + '</div>';
+        }
+        return '<li class="mk-item' + (open ? ' open' : '') + '"><button type="button" class="mk-row" data-mk="' + esc(p.id) + '" aria-expanded="' + open + '">' +
+          '<span class="mk-n' + (p.offers ? ' hot' : '') + '">' + p.offers + '</span>' +
+          '<span class="tx-n">' + esc(p.name) + '<small>' + [p.pos, p.seller ? 'von ' + esc(p.seller) : null, left(p.ends)].filter(Boolean).join(', ') + '</small>' +
+          chip +
+          '<small class="mk-tr">gestern <b class="' + trendCls(p.change1) + '">' + euroDelta(p.change1) + '</b> · vorgestern <b class="' + trendCls(p.change2) + '">' + euroDelta(p.change2) + '</b></small></span>' +
+          '<span class="mk-p">' + money(p.price) + '<small>' + (p.offers === 1 ? '1 Gebot' : p.offers + ' Gebote') + '</small></span></button>' + news + '</li>';
       }).join('') + '</ol>' : '<p class="egg-note">Gerade ist niemand auf dem Markt.</p>');
+  }
+  function toggleMarketNews(id) {
+    S.mkOpen[id] = !S.mkOpen[id];
+    renderMarket();
+    if (!S.mkOpen[id] || S.mkNews[id]) return;
+    api('/api/playernews', { id: id }).then(function (r) { S.mkNews[id] = r; }, function (e) { S.mkNews[id] = { error: e.message, items: [] }; })
+      .then(function () { if (!$('egg').hidden && $('egg-title').textContent === 'Transfermarkt') renderMarket(); });
   }
 
   function openEgg(id) {
@@ -2329,6 +2431,7 @@ body.egg-open{overflow:hidden}
       if (S.eggFired) { S.eggFired = false; return; }
       S.openM[el.dataset.m] = !S.openM[el.dataset.m]; render(false); return;
     }
+    if (el.dataset.mk) { toggleMarketNews(el.dataset.mk); return; }
     if (el.dataset.sum) { S.sumP[el.dataset.sum] = !S.sumP[el.dataset.sum]; render(false); return; }
     if (el.dataset.p) { S.openP[el.dataset.p] = !S.openP[el.dataset.p]; render(false); return; }
     if (el.id === 'tab-table') return setTab('table');
@@ -2460,6 +2563,10 @@ body.egg-open{overflow:hidden}
             return { id: m.id, name: m.name, teamValue: tv, teamValueDelta: d, bought: b, sold: so, transfers: int(0, 5), transferPlus: d - b + so };
           }).sort(function (a, b) { return b.transferPlus - a.transferPlus; }) });
         }
+        if (path === '/api/playernews') {
+          return copy({ found: true, items: [{ title: 'Trainer lobt Trainingsleistung', url: 'https://www.ligainsider.de/', at: new Date(Date.now() - 3600000).toISOString() },
+            { title: 'Zurück im Mannschaftstraining', url: 'https://www.ligainsider.de/', when: 'Gestern' }] });
+        }
         if (path === '/api/news') {
           var T = ['Trainer deutet Startelf-Comeback an', 'Muskuläre Probleme: Einsatz fraglich', 'Nach Gelbsperre wieder im Kader',
             'Konkurrenzkampf auf der Sechs spitzt sich zu', 'Wechselgerüchte um den Stammspieler', 'Rückkehr ins Mannschaftstraining'];
@@ -2473,7 +2580,8 @@ body.egg-open{overflow:hidden}
         if (path === '/api/market') {
           return copy({ players: SUR.slice(0, 9).map(function (n, k) {
             return { id: 'm' + k, name: n, pos: ['TW', 'ABW', 'MF', 'ST'][k % 4], price: int(5, 250) * 100000, offers: [3, 2, 2, 1, 1, 0, 0, 0, 0][k],
-              ends: new Date(Date.now() + int(20, 2800) * 60000).toISOString(), seller: k === 2 ? 'Toni' : null };
+              ends: new Date(Date.now() + int(20, 2800) * 60000).toISOString(), seller: k === 2 ? 'Toni' : null,
+              change1: int(-300, 400) * 1000, change2: int(-300, 400) * 1000, s11: pick(['sicher', 'wackelt', 'alternative', 'raus', null]) };
           }) });
         }
         if (path === '/api/manager') {
