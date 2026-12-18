@@ -881,11 +881,10 @@ async function market(kb, env) {
         trend: num(p.mvt),
         points: num(p.p),
         average: num(p.ap),
-        offers: Number(p.ofc) || 0,
         ends: p.exs != null ? new Date(now + Number(p.exs) * 1000).toISOString() : null,
         seller: p.u && names[String(p.u)] ? names[String(p.u)] : null,
       }))
-      .sort((a, b) => b.offers - a.offers || String(a.ends).localeCompare(String(b.ends)));
+      .sort((a, b) => String(a.ends).localeCompare(String(b.ends)));
     // Marktwert-Änderung gestern / vorgestern (letzte zwei Tagesupdates) + Startelf-Prognose
     await mapLimit(players, 4, async (p) => {
       try {
@@ -1131,12 +1130,12 @@ async function playerNews(kb, env, url) {
   const hit = (await insiderByNames({ [pid]: n }))[pid];
   if (!hit || !hit.liId) return { items: [], found: false };
   const path = '/' + hit.slug + '_' + hit.liId + '/';
-  const items = await cached('pn:' + path, 30 * 60000, async () =>
+  const items = await cached('pn2:' + path, 30 * 60000, async () =>
     parseNews(await liGet(path), Date.now())
       .filter((x) => x.slug === hit.slug)
       .sort((a, b) => b.n - a.n)
       .slice(0, 8)
-      .map((x) => ({ title: x.title, url: x.url, at: x.at, when: x.when || null })),
+      .map((x) => ({ title: x.title, url: x.url, at: x.at, when: x.when || null, date: x.date || null })),
   );
   return { items, found: true, page: LI + path };
 }
@@ -1174,6 +1173,9 @@ function parseNews(html, now) {
         it.at = agoToIso(t[1], now);
         it.when = t[1].trim();
       }
+      // Spielerseiten: <div class="news_column_mid ..."><span>27.10.2026 - 14:57</span>
+      const d = /news_column_mid[^>]*>\s*<span>\s*(\d{1,2})\.(\d{1,2})\.(\d{4})(?:\s*-\s*(\d{1,2}):(\d{2}))?/.exec(tail.slice(0, 600));
+      if (d) it.date = d[1].padStart(2, '0') + '.' + d[2].padStart(2, '0') + '.' + d[3] + (d[4] ? ', ' + d[4].padStart(2, '0') + ':' + d[5] + ' Uhr' : '');
     }
   }
   return [...items.values()].filter((x) => x.title.length > 8);
@@ -1236,6 +1238,7 @@ async function news(kb, env) {
         url: x.url,
         at: x.at,
         when: x.when || null,
+        date: x.date || null,
         player: ((n.first ? n.first + ' ' : '') + n.last).trim() || (meta[id] && meta[id].name) || '',
         playerId: id,
         pos: POS[meta[id] && meta[id].pos] || null,
@@ -1645,13 +1648,13 @@ body.egg-open{overflow:hidden}
 .egg-facts{margin-top:12px}
 .egg-tx.mk li{grid-template-columns:34px 1fr auto}
 .egg-tx.mk li.mk-item{display:block;padding:0}
-.mk-row{border:0;background:none;cursor:pointer;width:100%;text-align:left;display:grid;grid-template-columns:34px 1fr auto;gap:8px;align-items:center;padding:9px 0;font-size:14px}
+.mk-row{border:0;background:none;cursor:pointer;width:100%;text-align:left;display:grid;grid-template-columns:1fr auto;gap:8px;align-items:center;padding:9px 0;font-size:14px}
 .mk-row .s11{margin-top:3px}
 .s11.none{color:var(--muted);font-weight:600}
 .mk-tr{display:block;font-size:12px;color:var(--muted);margin-top:2px}
 .mk-tr b.plus{color:var(--plus)}
 .mk-tr b.minus{color:var(--minus)}
-.mk-news{padding:0 0 12px 42px;font-size:13px;color:var(--muted)}
+.mk-news{padding:0 0 12px 0;font-size:13px;color:var(--muted)}
 .mk-news ul{list-style:none;margin:0;padding:0;display:grid;gap:8px}
 .egg-tx.mk .mk-news li{display:block;padding:0;border:0}
 .mk-tr b{white-space:nowrap}
@@ -1754,6 +1757,18 @@ body.egg-open{overflow:hidden}
     return e - 17 > 90 ? '90+' : String(e - 17);
   }
   function liveMin(m, iso) { var s = String(m == null ? '' : m); return s && s !== '0' ? minute(s) : minute(estMinute(iso)); }
+  // Datum einer Meldung: festes Datum von LigaInsider, sonst aus "vor X Min." berechnet
+  function when(it) {
+    if (it.date) return it.date;
+    var t = Date.parse(it.at || '');
+    if (t) {
+      var d = new Date(t), today = new Date();
+      var hm = d.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' }) + ' Uhr';
+      if (d.toDateString() === today.toDateString()) return 'heute, ' + hm;
+      return d.toLocaleDateString('de-DE', { day: '2-digit', month: '2-digit', year: 'numeric' }) + ', ' + hm;
+    }
+    return it.when || '';
+  }
   function ago(iso) {
     var t = Date.parse(iso || ''); if (!t) return '';
     var m = Math.round((Date.now() - t) / 60000);
@@ -2178,7 +2193,7 @@ body.egg-open{overflow:hidden}
       return '<li><a href="' + esc(it.url) + '" target="_blank" rel="noopener noreferrer">' + esc(it.title) + '</a>' +
         '<span class="nm"><span class="who">' + esc(it.player) + (it.pos ? ' · ' + esc(it.pos) : '') + '</span>' +
         (it.managers || []).map(function (m) { return '<span class="mg">' + esc(m) + '</span>'; }).join('') +
-        ((it.at && ago(it.at)) || it.when ? '<span>' + esc((it.at && ago(it.at)) || it.when) + '</span>' : '') + '</span></li>';
+        (when(it) ? '<span>' + esc(when(it)) + '</span>' : '') + '</span></li>';
     }).join('');
   }
 
@@ -2285,10 +2300,8 @@ body.egg-open{overflow:hidden}
     if (mk) S.mk = mk;
     mk = S.mk || { players: [] };
     var list = mk.players || [];
-    var withBids = list.filter(function (p) { return p.offers > 0; }).length;
     $('egg-body').innerHTML =
-      '<p class="egg-note">' + list.length + ' Spieler auf dem Markt, ' + withBids + ' davon mit Geboten. ' +
-      'Wer bietet und wie viel, verrät Kickbase nicht. Tippe auf einen Spieler für seine News.</p>' +
+      '<p class="egg-note">' + list.length + ' Spieler auf dem Markt, sortiert nach Ablauf. Tippe auf einen Spieler für seine News.</p>' +
       (list.length ? '<ol class="egg-tx mk">' + list.map(function (p) {
         var open = !!S.mkOpen[p.id];
         var chip = S11[p.s11] ? '<span class="s11 ' + S11[p.s11][1] + '">' + S11[p.s11][0] + '</span>' : '<span class="s11 none">Prognose: keine Angabe</span>';
@@ -2299,15 +2312,14 @@ body.egg-open{overflow:hidden}
             ? 'Keine aktuellen LigaInsider-News zu diesem Spieler.'
             : '<ul>' + n.items.map(function (it) {
                 return '<li><a href="' + esc(it.url) + '" target="_blank" rel="noopener noreferrer">' + esc(it.title) + '</a>' +
-                  (it.at || it.when ? '<small>' + esc((it.at && ago(it.at)) || it.when) + '</small>' : '') + '</li>';
+                  (when(it) ? '<small>' + esc(when(it)) + '</small>' : '') + '</li>';
               }).join('') + '</ul>') + '</div>';
         }
         return '<li class="mk-item' + (open ? ' open' : '') + '"><button type="button" class="mk-row" data-mk="' + esc(p.id) + '" aria-expanded="' + open + '">' +
-          '<span class="mk-n' + (p.offers ? ' hot' : '') + '">' + p.offers + '</span>' +
           '<span class="tx-n">' + esc(p.name) + '<small>' + [p.pos, p.seller ? 'von ' + esc(p.seller) : null, left(p.ends)].filter(Boolean).join(', ') + '</small>' +
           chip +
           '<small class="mk-tr">gestern <b class="' + trendCls(p.change1) + '">' + euroDelta(p.change1) + '</b> · vorgestern <b class="' + trendCls(p.change2) + '">' + euroDelta(p.change2) + '</b></small></span>' +
-          '<span class="mk-p">' + money(p.price) + '<small>' + (p.offers === 1 ? '1 Gebot' : p.offers + ' Gebote') + '</small></span></button>' + news + '</li>';
+          '<span class="mk-p">' + money(p.price) + '</span></button>' + news + '</li>';
       }).join('') + '</ol>' : '<p class="egg-note">Gerade ist niemand auf dem Markt.</p>');
   }
   function toggleMarketNews(id) {
@@ -2565,7 +2577,7 @@ body.egg-open{overflow:hidden}
         }
         if (path === '/api/playernews') {
           return copy({ found: true, items: [{ title: 'Trainer lobt Trainingsleistung', url: 'https://www.ligainsider.de/', at: new Date(Date.now() - 3600000).toISOString() },
-            { title: 'Zurück im Mannschaftstraining', url: 'https://www.ligainsider.de/', when: 'Gestern' }] });
+            { title: 'Zurück im Mannschaftstraining', url: 'https://www.ligainsider.de/', date: '16.12.2026, 11:20 Uhr' }] });
         }
         if (path === '/api/news') {
           var T = ['Trainer deutet Startelf-Comeback an', 'Muskuläre Probleme: Einsatz fraglich', 'Nach Gelbsperre wieder im Kader',
