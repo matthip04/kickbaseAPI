@@ -1238,7 +1238,8 @@ function values(kb, env) {
       let tv0 = 0;
       await mapLimit(held0, 4, async (pid) => {
         try {
-          tv0 += mvAt(await mvHistory(kb, league, pid), day0);
+          const v = mvAt(await mvHistory(kb, league, pid), day0); // erst warten, dann addieren
+          tv0 += v;
         } catch (e) {
           gaps++;
         }
