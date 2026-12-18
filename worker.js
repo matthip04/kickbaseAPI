@@ -1713,7 +1713,7 @@ body.egg-open{overflow:hidden}
     <p class="newsnote">Meldungen von LigaInsider zu Spielern aus euren Kadern. Ein Tipp öffnet den Artikel auf ligainsider.de.</p>
   </div>
   <p class="note" id="note" hidden></p>
-  <footer>Live-Punkte über die inoffizielle Kickbase-API. Tippe auf einen Manager für seine Elf, auf einen Spieler für alle Punkte-Ereignisse. Startelf-Prognose: LigaInsider, „fest“ erst wenn Kickbase die offizielle Aufstellung hat. Punkte-Prognose: Saisonschnitt × Startelf-Chance, grobe Schätzung.</footer>
+  <footer>Live-Punkte über die inoffizielle Kickbase-API. Tippe auf einen Manager für seine Elf, auf einen Spieler für alle Punkte-Ereignisse. Startelf-Prognose: LigaInsider, „fest“ erst wenn Kickbase die offizielle Aufstellung hat. Punkte-Prognose: selbst gerechnet. Vor dem Spiel Saisonschnitt × Startelf-Chance; im Spiel bisherige Punkte + Schnitt für die Restzeit + Sieg/Niederlage (±15) und Zu-Null-Bonus, falls es beim aktuellen Stand bleibt.</footer>
   <div class="egg" id="egg" hidden role="dialog" aria-modal="true" aria-labelledby="egg-title">
     <div class="egg-sheet">
       <div class="egg-top"><h2 id="egg-title">Akte</h2><button type="button" id="egg-close" aria-label="Schließen">×</button></div>
@@ -1788,20 +1788,42 @@ body.egg-open{overflow:hidden}
     return f;
   }
   // Erwartete Punkte: fertig = echte Punkte; live = bisher + Schnitt × Restspielzeit; offen = Schnitt × Startelf-Chance
-  function expected(p) {
+  // Kickbase-Boni am Spielende (aus echten Spieldaten): Sieg +15, Niederlage −15, Remis 0.
+  // Zu Null: TW 50, ABW 30 (voll), MF bis 20, ST bis 10 (anteilig nach Spielminuten).
+  var CLEAN = { TW: 50, ABW: 30, MF: 20, ST: 10 };
+  // Prognose mit Aufschlüsselung: fertig = echte Punkte;
+  // live = bisher + Schnitt × Restzeit + Sieg/Niederlage und Zu-Null, falls es beim aktuellen Stand bleibt;
+  // offen = Schnitt × Startelf-Chance.
+  function forecast(p) {
     var avg = p.avg || 0;
-    if (p.state === 'done') return p.points;
-    if (p.state === 'live') {
-      if (!p.loaded) return avg * chance(p);
-      var keys = p.keys || [];
-      if (keys.some(function (k) { return k.kind === 'out' || k.kind === 'red' || k.kind === 'yellowred'; })) return p.points;
-      var mn = parseInt(liveMin(p.minute, p.kickoff), 10);
-      if (isNaN(mn)) mn = 45;
-      var rest = Math.max(0, 90 - mn) / 90;
-      var on = p.role !== 'bench' || keys.some(function (k) { return k.kind === 'in'; });
-      return p.points + avg * rest * (on ? 1 : 0.15);
+    if (p.state === 'done') return { total: p.points, parts: null };
+    if (p.state !== 'live') return { total: avg * chance(p), parts: null };
+    if (!p.loaded) return { total: avg * chance(p), parts: null };
+    var keys = p.keys || [];
+    var kin = keys.filter(function (k) { return k.kind === 'in'; })[0];
+    var kout = keys.filter(function (k) { return k.kind === 'out' || k.kind === 'red' || k.kind === 'yellowred'; })[0];
+    var mn = parseInt(liveMin(p.minute, p.kickoff), 10);
+    if (isNaN(mn)) mn = 45;
+    var played = p.role !== 'bench' || !!kin;
+    var rest = 0;
+    if (!kout) rest = Math.max(0, 90 - mn) / 90 * (played ? 1 : 0.15);
+    var parts = { now: p.points, rest: avg * rest, result: 0, clean: 0, score: null };
+    if (played && p.gf != null && p.ga != null) {
+      parts.score = p.gf + ':' + p.ga;
+      parts.result = p.gf > p.ga ? 15 : p.gf < p.ga ? -15 : 0;
+      if (p.ga === 0 && CLEAN[p.pos]) {
+        var from = kin && kin.min != null ? kin.min : 0;
+        var to = kout && kout.min != null ? kout.min : 90;
+        var share = p.pos === 'TW' || p.pos === 'ABW' ? 1 : Math.max(0, Math.min(1, (to - from) / 90));
+        parts.clean = Math.round(CLEAN[p.pos] * share);
+      }
     }
-    return avg * chance(p);
+    return { total: parts.now + parts.rest + parts.result + parts.clean, parts: parts };
+  }
+  function expected(p) {
+    var f = forecast(p);
+    p.expParts = f.parts;
+    return f.total;
   }
   function hhmm(d) { return d.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' }); }
   function kickoff(iso) {
@@ -1933,7 +1955,9 @@ body.egg-open{overflow:hidden}
         minute: (lv && lv.minute) || (match && match.minute) || '',
         kickoff: (match && match.kickoff) || (lv && lv.kickoff) || null,
         role: lv ? lv.role : null, keys: lv ? lv.keys : [], events: lv ? lv.events : [], loaded: !!lv,
-        avg: meta.avg == null ? null : meta.avg, status: meta.status || 0, s11: meta.s11 || null
+        avg: meta.avg == null ? null : meta.avg, status: meta.status || 0, s11: meta.s11 || null,
+        gf: match && match.state !== 'upcoming' ? Number((match.home.id === teamId ? match.home.goals : match.away.goals) || 0) : null,
+        ga: match && match.state !== 'upcoming' ? Number((match.home.id === teamId ? match.away.goals : match.home.goals) || 0) : null
       };
     }
     var rows = ov.managers.map(function (m) {
@@ -2095,6 +2119,14 @@ body.egg-open{overflow:hidden}
       if (p.avg != null) {
         if (p.state === 'done' || p.exp == null || p.exp === p.avg) info.push('Schnitt <b>' + pts(p.avg) + '</b>');
         else info.push('Prognose ≈ <b>' + pts(p.exp) + '</b> (Schnitt ' + pts(p.avg) + ')');
+      }
+      var xp = p.state === 'live' ? p.expParts : null;
+      if (xp) {
+        var bits = ['bisher ' + pts(xp.now)];
+        if (Math.round(xp.rest)) bits.push('Restzeit ' + delta(Math.round(xp.rest)));
+        if (xp.score) bits.push((xp.result > 0 ? 'Sieg ' : xp.result < 0 ? 'Niederlage ' : 'Remis ') + delta(xp.result) + ' (beim ' + xp.score + ')');
+        if (xp.clean) bits.push('zu Null ' + delta(xp.clean));
+        info.push(bits.join(' · '));
       }
       if (FIT[p.status] && p.state === 'upcoming') info.push('<b>' + FIT[p.status] + '</b>');
       var evs = (p.events || []).filter(function (e) { return e.p; });
