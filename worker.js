@@ -1189,6 +1189,80 @@ async function news(kb, env) {
   return { items, ready: true, source: 'LigaInsider', fetchedAt: li.at, updatedAt: new Date().toISOString() };
 }
 
+// ---------------------------------------------------------------- Marktwerte der letzten 7 Tage
+//
+// Teamwert ±7 T  = Teamwert jetzt − Teamwert vor 7 Tagen (Kader von damals, Marktwerte von damals)
+// Transferplus   = Teamwert ±7 T − Käufe + Verkäufe in den 7 Tagen
+//                = Marktwertgewinn der gehaltenen Spieler + Gewinn aus Käufen/Verkäufen in der Woche
+// Marktwertverlauf: /v4/competitions/{cid}/players/{pid}/marketvalue/92 → it[{dt: Tage seit 1970, mv}]
+
+const DAY_MS = 86400000;
+
+function mvHistory(kb, league, pid) {
+  return cached('mvh:' + pid, 3 * 3600 * 1000, async () => {
+    const r = await kb.get('/v4/competitions/' + league.cid + '/players/' + encodeURIComponent(pid) + '/marketvalue/92');
+    return (r.it || []).map((x) => [Number(x.dt), Number(x.mv) || 0]).sort((a, b) => a[0] - b[0]);
+  });
+}
+function mvAt(hist, day) {
+  let v = null;
+  for (const [d, mv] of hist) {
+    if (d > day) break;
+    v = mv;
+  }
+  return v == null && hist.length ? hist[0][1] : v || 0;
+}
+
+function values(kb, env) {
+  return background('values', 30 * 60000, async () => {
+    const league = await getLeague(kb, env);
+    const md = await matchdays(kb, league);
+    const rk = await cached('rk:' + league.id + ':' + num(md.day), 20000, () =>
+      kb.get('/v4/leagues/' + league.id + '/ranking', { dayNumber: num(md.day) }),
+    );
+    const now = Date.now();
+    const t0 = now - 7 * DAY_MS;
+    const day0 = Math.floor(t0 / DAY_MS);
+    let gaps = 0;
+    const rows = await mapLimit(rk.us || [], 2, async (u) => {
+      const uid = String(u.i);
+      const [sq, txs] = await Promise.all([
+        cached('sq:' + league.id + ':' + uid, 5 * 60000, () => kb.get('/v4/leagues/' + league.id + '/managers/' + uid + '/squad')),
+        transfersOf(kb, league, uid),
+      ]);
+      const squad = (sq.it || []).map((p) => ({ id: String(p.pi), mv: Number(p.mv) || 0 }));
+      const ids = new Set(squad.map((p) => p.id));
+      const week = txs.filter((x) => Date.parse(x.date) > t0);
+      const cands = new Set([...ids, ...week.map((x) => x.pid)]);
+      const held0 = [...cands].filter((pid) => owned(txs, ids, pid, t0));
+      let tv0 = 0;
+      await mapLimit(held0, 4, async (pid) => {
+        try {
+          tv0 += mvAt(await mvHistory(kb, league, pid), day0);
+        } catch (e) {
+          gaps++;
+        }
+      });
+      const tv = squad.reduce((s, p) => s + p.mv, 0);
+      const bought = week.filter((x) => x.kind === 'buy').reduce((s, x) => s + x.price, 0);
+      const sold = week.filter((x) => x.kind === 'sell').reduce((s, x) => s + x.price, 0);
+      return {
+        id: uid,
+        name: String(u.n || u.unm || '').trim(),
+        teamValue: tv,
+        teamValueBefore: tv0,
+        teamValueDelta: tv - tv0,
+        bought,
+        sold,
+        transfers: week.length,
+        transferPlus: tv - tv0 - bought + sold,
+      };
+    });
+    rows.sort((a, b) => b.transferPlus - a.transferPlus);
+    return { since: new Date(t0).toISOString(), managers: rows, complete: gaps === 0, updatedAt: new Date().toISOString() };
+  }, 20000);
+}
+
 async function raw(kb, env, url) {
   if (!env.DEBUG_KEY || url.searchParams.get('debug') !== String(env.DEBUG_KEY)) {
     throw new HttpError(403, '/api/raw ist nur mit DEBUG_KEY freigeschaltet (?debug=...).');
@@ -1282,6 +1356,10 @@ export default {
           return json(await managerFile(kb, env, url));
         case '/api/news':
           return json(await news(kb, env));
+        case '/api/values': {
+          const v = await values(kb, env);
+          return json(v || { managers: [], ready: false });
+        }
         case '/api/leagues': {
           const sel = await kb.get('/v4/leagues/selection');
           return json({ leagues: (sel.it || []).map((l) => ({ id: str(l.i), name: l.n, competitionId: str(l.cpi) })) });
@@ -1448,6 +1526,19 @@ body::before{content:"";position:fixed;inset:0 0 auto;height:env(safe-area-inset
 .news .nm .who{color:var(--ink);font-weight:600}
 .news .nm .mg{padding:0 7px;border-radius:999px;background:var(--chip);color:var(--ink);font-size:12px;font-weight:700}
 .newsnote{font-size:12px;color:var(--muted);margin:10px 0 0}
+.values{margin-top:26px}
+.values h2{margin:0 0 8px;font-size:19px;font-weight:800;font-stretch:78%}
+.vwrap{overflow-x:auto;border:1px solid var(--line);border-radius:12px;background:var(--surface)}
+.vt{width:100%;border-collapse:collapse;font-size:14px}
+.vt th{font-size:12px;font-weight:700;color:var(--muted);text-align:right;padding:9px 10px 6px;white-space:nowrap}
+.vt th:first-child,.vt td:first-child{text-align:left}
+.vt td{padding:9px 10px;border-top:1px solid var(--line);text-align:right;white-space:nowrap}
+.vt td:first-child{font-weight:700;max-width:9em;overflow:hidden;text-overflow:ellipsis}
+.vt td.plus{color:var(--plus);font-weight:700}
+.vt td.minus{color:var(--minus);font-weight:700}
+.vt td.big{font-size:16px;font-weight:800}
+.vt .vempty{text-align:left;color:var(--muted)}
+.vt small{display:block;font-size:11px;font-weight:400;color:var(--muted)}
 
 .ticker li{display:grid;grid-template-columns:38px 30px 1fr auto;align-items:center;gap:8px;padding:12px 0;border-bottom:1px solid var(--line)}
 .ticker li.empty{display:block;color:var(--muted);border:0}
@@ -1527,18 +1618,25 @@ body.egg-open{overflow:hidden}
   <p class="error" id="error" hidden></p>
   <div class="matches" id="matches" aria-label="Spiele des Spieltags"></div>
   <div class="tabs" role="tablist">
-    <button type="button" role="tab" id="tab-table" aria-selected="true" aria-controls="table">Tabelle</button>
+    <button type="button" role="tab" id="tab-table" aria-selected="true" aria-controls="tablebox">Tabelle</button>
     <button type="button" role="tab" id="tab-ticker" aria-selected="false" aria-controls="ticker">Ticker</button>
     <button type="button" role="tab" id="tab-news" aria-selected="false" aria-controls="newsbox">News</button>
   </div>
-  <ol class="managers" id="table" role="tabpanel" aria-labelledby="tab-table"></ol>
+  <div id="tablebox" role="tabpanel" aria-labelledby="tab-table">
+    <ol class="managers" id="table"></ol>
+    <section class="values" id="values" aria-labelledby="values-h">
+      <h2 id="values-h">Marktwerte, letzte 7 Tage</h2>
+      <div class="vwrap"><table class="vt"><thead><tr><th>Manager</th><th>Teamwert</th><th>± 7 Tage</th><th>Transferplus</th></tr></thead><tbody id="vbody"><tr><td colspan="4" class="vempty">Lädt …</td></tr></tbody></table></div>
+      <p class="newsnote">Transferplus = Marktwertgewinn der Spieler, die man in der Woche hatte, plus Gewinn aus Käufen und Verkäufen. Teamwert ± 7 Tage enthält auch Käufe und Verkäufe. Beträge in Mio. €.</p>
+    </section>
+  </div>
   <ol class="ticker" id="ticker" role="tabpanel" aria-labelledby="tab-ticker" hidden></ol>
   <div id="newsbox" role="tabpanel" aria-labelledby="tab-news" hidden>
     <ul class="news" id="news"><li class="empty">Lädt News …</li></ul>
     <p class="newsnote">Meldungen von LigaInsider zu Spielern aus euren Kadern. Ein Tipp öffnet den Artikel auf ligainsider.de.</p>
   </div>
   <p class="note" id="note" hidden></p>
-  <footer>Live-Punkte über die inoffizielle Kickbase-API. Tippe auf einen Manager für seine Elf, auf einen Spieler für alle Punkte-Ereignisse. Startelf-Prognose: LigaInsider. Prognose-Punkte: Saisonschnitt × Startelf-Chance, grobe Schätzung.</footer>
+  <footer>Live-Punkte über die inoffizielle Kickbase-API. Tippe auf einen Manager für seine Elf, auf einen Spieler für alle Punkte-Ereignisse. Startelf-Prognose: LigaInsider, „fest“ erst wenn Kickbase die offizielle Aufstellung hat. Punkte-Prognose: Saisonschnitt × Startelf-Chance, grobe Schätzung.</footer>
   <div class="egg" id="egg" hidden role="dialog" aria-modal="true" aria-labelledby="egg-title">
     <div class="egg-sheet">
       <div class="egg-top"><h2 id="egg-title">Akte</h2><button type="button" id="egg-close" aria-label="Schließen">×</button></div>
@@ -1562,7 +1660,7 @@ body.egg-open{overflow:hidden}
     'in': ['↑', 'Eingewechselt'], out: ['↓', 'Ausgewechselt']
   };
   var S = { day: Number(Q.get('day')) || null, ov: null, live: {}, at: {}, openM: {}, openP: {}, shown: {},
-    tab: 'table', sumP: {}, news: null, newsAt: 0, newsBusy: false, busy: false, again: false, timer: 0, okAt: null, err: '', gen: 0, init: false };
+    tab: 'table', sumP: {}, vals: null, valAt: 0, valBusy: false, news: null, newsAt: 0, newsBusy: false, busy: false, again: false, timer: 0, okAt: null, err: '', gen: 0, init: false };
   var Demo = DEMO ? makeDemo() : null;
 
   function $(id) { return document.getElementById(id); }
@@ -1589,9 +1687,11 @@ body.egg-open{overflow:hidden}
     var h = Math.round(m / 60); if (h < 24) return 'vor ' + h + ' Std.';
     var d = Math.round(h / 24); return d === 1 ? 'gestern' : 'vor ' + d + ' Tagen';
   }
-  var S11 = { sicher: ['Startelf', 'ok'], wackelt: ['Startelf wackelt', 'warn'], alternative: ['nur Alternative', 'alt'], raus: ['nicht in der Startelf', 'bad'] };
+  var S11 = { sicher: ['Prognose: Startelf', 'ok'], wackelt: ['Prognose: Startelf wackelt', 'warn'], alternative: ['Prognose: nur Alternative', 'alt'], raus: ['Prognose: nicht in der Startelf', 'bad'] };
   var FIT = { 1: 'verletzt', 2: 'angeschlagen', 4: 'Aufbautraining', 8: 'Rotsperre' };
   function chance(p) {
+    if (p.role === 'start') return 1;
+    if (p.role === 'bench' || p.role === 'sub') return 0.15;
     if (p.status === 1 || p.status === 8) return 0;
     var f = { sicher: 1, wackelt: 0.65, alternative: 0.3, raus: 0.08 }[p.s11];
     if (f == null) f = 0.85;
@@ -1685,7 +1785,12 @@ body.egg-open{overflow:hidden}
     Object.keys(ov.players).forEach(function (id) {
       var meta = ov.players[id], m = meta.teamId ? tm[meta.teamId] : null, st = m ? m.state : null;
       var prev = S.live[id], age = now - (S.at[id] || 0);
-      if (st === 'upcoming') return;
+      if (st === 'upcoming') {
+        // ab 75 Min. vor Anpfiff nach der offiziellen Aufstellung fragen
+        var ko = m && Date.parse(m.kickoff || '');
+        if (ko && ko - now < 75 * 60000 && (force || age > 120000)) rest.push(id);
+        return;
+      }
       if (st === 'live') { if (force || age > 20000) live.push(id); return; }
       if (!prev || prev.error || force || prev.state === 'live' || age > 600000) { rest.push(id); return; }
       if (prev.state === 'upcoming' && prev.kickoff && Date.parse(prev.kickoff) <= now) rest.push(id);
@@ -1746,11 +1851,12 @@ body.egg-open{overflow:hidden}
       var players = [];
       m.lineup.forEach(function (id, slot) { if (id) players.push(row(id, slot)); });
       players.sort(function (a, b) { return ((POS_RANK[a.pos] || 5) - (POS_RANK[b.pos] || 5)) || (a.slot - b.slot); });
-      var points = 0, played = 0, missing = 0, prog = 0, open = 0;
+      var points = 0, played = 0, missing = 0, prog = 0, open = 0, avgSum = 0;
       players.forEach(function (p) {
         points += p.points;
         p.exp = Math.round(expected(p));
         prog += p.exp;
+        avgSum += p.avg || 0;
         if (p.state !== 'done') open++;
         if (p.state !== 'upcoming') { played++; if (!p.loaded) missing++; }
       });
@@ -1760,7 +1866,7 @@ body.egg-open{overflow:hidden}
       var o = m.official || {};
       var season = o.season == null ? null : current ? o.season - (o.day || 0) + points : o.season;
       bench.forEach(function (p) { p.exp = Math.round(expected(p)); });
-      return { id: m.id, name: m.name, points: points, season: season, officialRank: o.seasonRank, prog: prog, open: open,
+      return { id: m.id, name: m.name, points: points, season: season, officialRank: o.seasonRank, prog: prog, open: open, avgSum: avgSum,
         played: played, size: players.length, missing: missing, players: players, bench: bench,
         benchPoints: benchPlayed.reduce(function (s, p) { return s + p.points; }, 0),
         benchPlayed: benchPlayed.length, swap: bestSwap(players, bench) };
@@ -1840,7 +1946,7 @@ body.egg-open{overflow:hidden}
       var meta = r.size
         ? '<span>' + r.played + '/' + r.size + ' gespielt</span>' +
           (r.season != null ? '<span>Gesamt ' + pts(r.season) + ', Platz ' + r.seasonRank + trend(r) + '</span>' : '') +
-          (r.open && current ? '<span class="prog" title="Grobe Schätzung aus Saisonschnitt und Startelf-Chance">Prognose ≈ ' + pts(r.prog) + '</span>' : '') +
+          (r.open && current ? '<span class="prog" title="Grobe Schätzung aus Saisonschnitt und Startelf-Chance">Prognose ≈ ' + pts(r.prog) + ' · Kaderschnitt ' + pts(r.avgSum) + '</span>' : '') +
           (r.benchPlayed ? '<span class="benchsum">Bank ' + delta(r.benchPoints) + '</span>' : '') +
           (r.missing ? '<span>' + r.missing + ' laden noch</span>' : '')
         : '<span>Aufstellung nicht sichtbar</span>';
@@ -1883,7 +1989,10 @@ body.egg-open{overflow:hidden}
     var cls = p.points < 0 ? ' neg' : p.points === 0 ? ' zero' : '';
     var chip = '';
     if (p.state === 'upcoming') {
-      if (FIT[p.status] && (p.status === 1 || p.status === 8)) chip = '<span class="s11 bad">' + FIT[p.status] + '</span>';
+      // Kickbase kennt die offizielle Aufstellung ca. 1 Std. vor Anpfiff → dann "fest"
+      if (p.role === 'start') chip = '<span class="s11 ok fix">Startelf fest</span>';
+      else if (p.role === 'bench' || p.role === 'sub') chip = '<span class="s11 alt fix">Bank fest</span>';
+      else if (FIT[p.status] && (p.status === 1 || p.status === 8)) chip = '<span class="s11 bad">' + FIT[p.status] + '</span>';
       else if (S11[p.s11]) chip = '<span class="s11 ' + S11[p.s11][1] + '">' + S11[p.s11][0] + '</span>';
     }
     var row = '<button type="button" class="prow" data-p="' + esc(p.id) + '" aria-expanded="' + open + '">' +
@@ -1894,10 +2003,11 @@ body.egg-open{overflow:hidden}
     var detail = '';
     if (open) {
       var info = [];
-      if (p.avg != null) info.push('Schnitt <b>' + pts(p.avg) + '</b>');
-      if (p.state !== 'done' && p.exp != null && p.avg != null) info.push('erwartet ≈ <b>' + pts(p.exp) + '</b>');
-      if (p.state === 'upcoming' && S11[p.s11]) info.push('LigaInsider: <b>' + S11[p.s11][0] + '</b>');
-      if (FIT[p.status]) info.push('<b>' + FIT[p.status] + '</b>');
+      if (p.avg != null) {
+        if (p.state === 'done' || p.exp == null || p.exp === p.avg) info.push('Schnitt <b>' + pts(p.avg) + '</b>');
+        else info.push('Prognose ≈ <b>' + pts(p.exp) + '</b> (Schnitt ' + pts(p.avg) + ')');
+      }
+      if (FIT[p.status] && p.state === 'upcoming') info.push('<b>' + FIT[p.status] + '</b>');
       var evs = (p.events || []).filter(function (e) { return e.p; });
       var sum = !!S.sumP[p.id];
       if (evs.length) info.push('<button type="button" data-sum="' + esc(p.id) + '">' + (sum ? 'Nach Zeit' : 'Nach Art') + '</button>');
@@ -1943,6 +2053,33 @@ body.egg-open{overflow:hidden}
     });
     return list.filter(function (g) { return g.p !== 0; })
       .sort(function (a, b) { return (Math.abs(b.p) - Math.abs(a.p)) || (b.n - a.n); });
+  }
+
+  // ---------------------------------------------------------- Marktwerte (7 Tage)
+
+  function mio(n, sign) {
+    if (n == null || isNaN(n)) return '–';
+    var v = (Math.abs(n) / 1e6).toLocaleString('de-DE', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    return (n < 0 ? '−' : sign && n > 0 ? '+' : '') + v;
+  }
+  function loadValues(force) {
+    if (S.valBusy || (!force && S.vals && Date.now() - S.valAt < 10 * 60000)) return;
+    S.valBusy = true;
+    api('/api/values').then(function (r) {
+      S.vals = r; S.valAt = r && r.ready === false ? 0 : Date.now();
+    }, function (e) { S.vals = { error: e.message, managers: [] }; S.valAt = Date.now() - 8 * 60000; })
+      .then(function () { S.valBusy = false; renderValues(); if (S.vals && S.vals.ready === false) setTimeout(function () { loadValues(true); }, 15000); });
+  }
+  function renderValues() {
+    var v = S.vals, b = $('vbody');
+    if (!v || v.ready === false) { b.innerHTML = '<tr><td colspan="4" class="vempty">Marktwerte werden berechnet …</td></tr>'; return; }
+    if (v.error) { b.innerHTML = '<tr><td colspan="4" class="vempty">Gerade nicht abrufbar.</td></tr>'; return; }
+    b.innerHTML = v.managers.map(function (m) {
+      var cls = function (n) { return n > 0 ? 'plus' : n < 0 ? 'minus' : ''; };
+      var tx = m.transfers ? '<small>' + m.transfers + (m.transfers === 1 ? ' Transfer' : ' Transfers') + '</small>' : '';
+      return '<tr><td>' + esc(m.name) + '</td><td>' + mio(m.teamValue) + '</td><td class="' + cls(m.teamValueDelta) + '">' + mio(m.teamValueDelta, true) +
+        '</td><td class="big ' + cls(m.transferPlus) + '">' + mio(m.transferPlus, true) + tx + '</td></tr>';
+    }).join('');
   }
 
   // ---------------------------------------------------------- News (LigaInsider)
@@ -2002,7 +2139,8 @@ body.egg-open{overflow:hidden}
     $('tab-table').setAttribute('aria-selected', String(t === 'table'));
     $('tab-ticker').setAttribute('aria-selected', String(t === 'ticker'));
     $('tab-news').setAttribute('aria-selected', String(t === 'news'));
-    $('table').hidden = t !== 'table';
+    $('tablebox').hidden = t !== 'table';
+    if (t === 'table') loadValues(false);
     $('ticker').hidden = t !== 'ticker';
     $('newsbox').hidden = t !== 'news';
     if (t === 'news') { renderNews(); loadNews(false); }
@@ -2195,7 +2333,7 @@ body.egg-open{overflow:hidden}
     if (el.id === 'tab-table') return setTab('table');
     if (el.id === 'tab-ticker') return setTab('ticker');
     if (el.id === 'tab-news') return setTab('news');
-    if (el.id === 'status') { if (S.tab === 'news') loadNews(true); return refresh(true); }
+    if (el.id === 'status') { if (S.tab === 'news') loadNews(true); if (S.tab === 'table') loadValues(true); return refresh(true); }
     if ((el.id === 'prev' || el.id === 'next') && S.ov) {
       S.day = S.ov.day + (el.id === 'prev' ? -1 : 1);
       S.gen++;
@@ -2314,6 +2452,12 @@ body.egg-open{overflow:hidden}
           var out = {};
           String(params.ids || '').split(',').forEach(function (id) { if (live[id]) out[id] = live[id]; });
           return copy({ day: 11, players: out });
+        }
+        if (path === '/api/values') {
+          return copy({ managers: managers.map(function (m) {
+            var tv = int(150, 320) * 1e6, d = int(-80, 120) * 1e5, b = int(0, 3) * 4e6, so = int(0, 2) * 5e6;
+            return { id: m.id, name: m.name, teamValue: tv, teamValueDelta: d, bought: b, sold: so, transfers: int(0, 5), transferPlus: d - b + so };
+          }).sort(function (a, b) { return b.transferPlus - a.transferPlus; }) });
         }
         if (path === '/api/news') {
           var T = ['Trainer deutet Startelf-Comeback an', 'Muskuläre Probleme: Einsatz fraglich', 'Nach Gelbsperre wieder im Kader',
