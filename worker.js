@@ -1305,7 +1305,7 @@ function windowFromMatchdays(md) {
 }
 
 function values(kb, env) {
-  return background('values2', 30 * 60000, async () => {
+  return background('values3', 30 * 60000, async () => {
     const league = await getLeague(kb, env);
     const md = await matchdays(kb, league);
     const win = windowFromMatchdays(md);
@@ -1314,7 +1314,9 @@ function values(kb, env) {
       kb.get('/v4/leagues/' + league.id + '/ranking', { dayNumber: num(md.day) }),
     );
     const t0 = win.from, t1 = win.to;
-    const d0 = Math.floor(t0 / DAY_MS), d1 = Math.floor(t1 / DAY_MS);
+    // Kickbase-Eintrag mit dt = D gilt ab dem Update am Abend von Tag D (~22 Uhr dt. Zeit, 21 Uhr UTC)
+    const dayOf = (t) => Math.floor((t - 21 * 3600000) / DAY_MS);
+    const d0 = dayOf(t0), d1 = dayOf(t1);
     let gaps = 0;
     const rows = await mapLimit(rk.us || [], 2, async (u) => {
       const uid = String(u.i);
