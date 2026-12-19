@@ -1288,16 +1288,33 @@ function mvAt(hist, day) {
   return v == null && hist.length ? hist[0][1] : v || 0;
 }
 
+// Zeitraum: Anpfiff des letzten Spieltags (meist Fr 20:30) bis Anpfiff des aktuellen Spieltags.
+// Marktwerte ändern sich nachts gegen 22 Uhr, der Tageswert gilt also zum Anpfiff am Abend.
+function windowFromMatchdays(md) {
+  const starts = (md.it || [])
+    .map((g) => ({
+      day: num(g.day),
+      ko: Math.min(...(g.it || []).map((m) => Date.parse(m.dt || '') || Infinity)),
+    }))
+    .filter((x) => x.day && Number.isFinite(x.ko) && x.ko <= Date.now())
+    .sort((a, b) => a.ko - b.ko);
+  if (starts.length < 2) return null;
+  const cur = starts[starts.length - 1];
+  const prev = starts[starts.length - 2];
+  return { from: prev.ko, to: cur.ko, fromDay: prev.day, toDay: cur.day };
+}
+
 function values(kb, env) {
-  return background('values', 30 * 60000, async () => {
+  return background('values2', 30 * 60000, async () => {
     const league = await getLeague(kb, env);
     const md = await matchdays(kb, league);
+    const win = windowFromMatchdays(md);
+    if (!win) throw new Error('Noch keine zwei Spieltage gestartet');
     const rk = await cached('rk:' + league.id + ':' + num(md.day), 20000, () =>
       kb.get('/v4/leagues/' + league.id + '/ranking', { dayNumber: num(md.day) }),
     );
-    const now = Date.now();
-    const t0 = now - 7 * DAY_MS;
-    const day0 = Math.floor(t0 / DAY_MS);
+    const t0 = win.from, t1 = win.to;
+    const d0 = Math.floor(t0 / DAY_MS), d1 = Math.floor(t1 / DAY_MS);
     let gaps = 0;
     const rows = await mapLimit(rk.us || [], 2, async (u) => {
       const uid = String(u.i);
@@ -1305,37 +1322,66 @@ function values(kb, env) {
         cached('sq:' + league.id + ':' + uid, 5 * 60000, () => kb.get('/v4/leagues/' + league.id + '/managers/' + uid + '/squad')),
         transfersOf(kb, league, uid),
       ]);
-      const squad = (sq.it || []).map((p) => ({ id: String(p.pi), mv: Number(p.mv) || 0 }));
-      const ids = new Set(squad.map((p) => p.id));
-      const week = txs.filter((x) => Date.parse(x.date) > t0);
-      const cands = new Set([...ids, ...week.map((x) => x.pid)]);
-      const held0 = [...cands].filter((pid) => owned(txs, ids, pid, t0));
-      let tv0 = 0;
-      await mapLimit(held0, 4, async (pid) => {
+      const ids = new Set((sq.it || []).map((p) => String(p.pi)));
+      const inWin = txs.filter((x) => { const t = Date.parse(x.date); return t > t0 && t <= t1; });
+      const cands = new Set([...inWin.map((x) => x.pid)]);
+      for (const pid of ids) cands.add(pid);
+      for (const x of txs) cands.add(x.pid);
+      let teamValue = 0, total = 0, trading = 0, kept = 0, keptCount = 0;
+      await mapLimit([...cands], 4, async (pid) => {
+        const at0 = owned(txs, ids, pid, t0);
+        const at1 = owned(txs, ids, pid, t1);
+        const mine = inWin.filter((x) => x.pid === pid).sort((a, b) => Date.parse(a.date) - Date.parse(b.date));
+        if (!at0 && !at1 && !mine.length) return;
+        let hist;
         try {
-          const v = mvAt(await mvHistory(kb, league, pid), day0); // erst warten, dann addieren
-          tv0 += v;
+          hist = await mvHistory(kb, league, pid);
         } catch (e) {
           gaps++;
+          return;
         }
+        const mv0 = mvAt(hist, d0), mv1 = mvAt(hist, d1);
+        // Gewinn dieses Spielers im Zeitraum: Start = Marktwert (oder Kaufpreis), Ende = Marktwert (oder Verkaufspreis)
+        let gain = 0;
+        let cur = at0 ? mv0 : null;
+        for (const x of mine) {
+          if (x.kind === 'buy') cur = x.price;
+          else {
+            gain += x.price - (cur == null ? x.price : cur);
+            cur = null;
+          }
+        }
+        if (at1) {
+          gain += mv1 - (cur == null ? mv1 : cur);
+          teamValue += mv1;
+        }
+        total += gain;
+        if (at0 && at1 && !mine.length) {
+          kept += gain;
+          keptCount++;
+        } else trading += gain;
       });
-      const tv = squad.reduce((s, p) => s + p.mv, 0);
-      const bought = week.filter((x) => x.kind === 'buy').reduce((s, x) => s + x.price, 0);
-      const sold = week.filter((x) => x.kind === 'sell').reduce((s, x) => s + x.price, 0);
       return {
         id: uid,
         name: String(u.n || u.unm || '').trim(),
-        teamValue: tv,
-        teamValueBefore: tv0,
-        teamValueDelta: tv - tv0,
-        bought,
-        sold,
-        transfers: week.length,
-        transferPlus: tv - tv0 - bought + sold,
+        teamValue,
+        total,
+        kept,
+        keptCount,
+        trading,
+        transfers: inWin.length,
       };
     });
-    rows.sort((a, b) => b.transferPlus - a.transferPlus);
-    return { since: new Date(t0).toISOString(), managers: rows, complete: gaps === 0, updatedAt: new Date().toISOString() };
+    rows.sort((a, b) => b.total - a.total);
+    return {
+      from: new Date(t0).toISOString(),
+      to: new Date(t1).toISOString(),
+      fromDay: win.fromDay,
+      toDay: win.toDay,
+      managers: rows,
+      complete: gaps === 0,
+      updatedAt: new Date().toISOString(),
+    };
   }, 20000);
 }
 
@@ -1613,14 +1659,14 @@ body::before{content:"";position:fixed;inset:0 0 auto;height:env(safe-area-inset
 .values{margin-top:26px}
 .values h2{margin:0 0 8px;font-size:19px;font-weight:800;font-stretch:78%}
 .vwrap{overflow-x:auto;border:1px solid var(--line);border-radius:12px;background:var(--surface)}
-.vt{width:100%;border-collapse:collapse;font-size:14px}
-.vt th{font-size:12px;font-weight:700;color:var(--muted);text-align:right;padding:9px 10px 6px;white-space:nowrap}
+.vt{width:100%;border-collapse:collapse;font-size:13px}
+.vt th{font-size:12px;font-weight:700;color:var(--muted);text-align:right;padding:9px 7px 6px;white-space:nowrap}
 .vt th:first-child,.vt td:first-child{text-align:left}
-.vt td{padding:9px 10px;border-top:1px solid var(--line);text-align:right;white-space:nowrap}
+.vt td{padding:9px 7px;border-top:1px solid var(--line);text-align:right;white-space:nowrap}
 .vt td:first-child{font-weight:700;max-width:9em;overflow:hidden;text-overflow:ellipsis}
 .vt td.plus{color:var(--plus);font-weight:700}
 .vt td.minus{color:var(--minus);font-weight:700}
-.vt td.big{font-size:16px;font-weight:800}
+.vt td.big{font-size:15px;font-weight:800}
 .vt .vempty{text-align:left;color:var(--muted)}
 .vt small{display:block;font-size:11px;font-weight:400;color:var(--muted)}
 
@@ -1724,9 +1770,10 @@ body.egg-open{overflow:hidden}
   <div id="tablebox" role="tabpanel" aria-labelledby="tab-table">
     <ol class="managers" id="table"></ol>
     <section class="values" id="values" aria-labelledby="values-h">
-      <h2 id="values-h">Marktwerte, letzte 7 Tage</h2>
-      <div class="vwrap"><table class="vt"><thead><tr><th>Manager</th><th>Teamwert</th><th>± 7 Tage</th><th>Transferplus</th></tr></thead><tbody id="vbody"><tr><td colspan="4" class="vempty">Lädt …</td></tr></tbody></table></div>
-      <p class="newsnote">Transferplus = Marktwertgewinn der Spieler, die man in der Woche hatte, plus Gewinn aus Käufen und Verkäufen. Teamwert ± 7 Tage enthält auch Käufe und Verkäufe. Beträge in Mio. €.</p>
+      <h2 id="values-h">Marktwerte, Spieltag zu Spieltag</h2>
+      <p class="newsnote" id="vrange"></p>
+      <div class="vwrap"><table class="vt"><thead><tr><th>Manager</th><th>Teamwert</th><th>Kader-Plus</th><th>Trading</th></tr></thead><tbody id="vbody"><tr><td colspan="4" class="vempty">Lädt …</td></tr></tbody></table></div>
+      <p class="newsnote">Teamwert: Marktwert des Kaders zum Anpfiff des aktuellen Spieltags. Kader-Plus: was alle Spieler, die man im Zeitraum hatte, an Wert gewonnen haben, inklusive Gewinn aus Verkäufen (Startwert = Marktwert zum letzten Anpfiff oder Kaufpreis). Trading: dasselbe ohne die Spieler, die man die ganze Zeit behalten hat, also nur Käufe und Verkäufe. Beträge in Mio. €.</p>
     </section>
   </div>
   <ol class="ticker" id="ticker" role="tabpanel" aria-labelledby="tab-ticker" hidden></ol>
@@ -2222,11 +2269,14 @@ body.egg-open{overflow:hidden}
     var v = S.vals, b = $('vbody');
     if (!v || v.ready === false) { b.innerHTML = '<tr><td colspan="4" class="vempty">Marktwerte werden berechnet …</td></tr>'; return; }
     if (v.error) { b.innerHTML = '<tr><td colspan="4" class="vempty">Gerade nicht abrufbar.</td></tr>'; return; }
+    var fmt = function (iso) { var d = new Date(iso); return d.toLocaleDateString('de-DE', { weekday: 'short', day: '2-digit', month: '2-digit' }) + ' ' + hhmm(d); };
+    $('vrange').textContent = v.from ? 'Anpfiff Spieltag ' + v.fromDay + ' (' + fmt(v.from) + ') bis Anpfiff Spieltag ' + v.toDay + ' (' + fmt(v.to) + ')' : '';
     b.innerHTML = v.managers.map(function (m) {
       var cls = function (n) { return n > 0 ? 'plus' : n < 0 ? 'minus' : ''; };
-      var tx = m.transfers ? '<small>' + m.transfers + (m.transfers === 1 ? ' Transfer' : ' Transfers') + '</small>' : '';
-      return '<tr><td>' + esc(m.name) + '</td><td>' + mio(m.teamValue) + '</td><td class="' + cls(m.teamValueDelta) + '">' + mio(m.teamValueDelta, true) +
-        '</td><td class="big ' + cls(m.transferPlus) + '">' + mio(m.transferPlus, true) + tx + '</td></tr>';
+      var tx = '<small>' + (m.transfers ? m.transfers + (m.transfers === 1 ? ' Transfer' : ' Transfers') : 'keine Transfers') + '</small>';
+      var keptTxt = '<small>behalten ' + mio(m.kept, true) + '</small>';
+      return '<tr><td>' + esc(m.name) + '</td><td>' + mio(m.teamValue) + '</td><td class="' + cls(m.total) + '">' + mio(m.total, true) + keptTxt +
+        '</td><td class="big ' + cls(m.trading) + '">' + mio(m.trading, true) + tx + '</td></tr>';
     }).join('');
   }
 
@@ -2630,9 +2680,9 @@ body.egg-open{overflow:hidden}
         }
         if (path === '/api/values') {
           return copy({ managers: managers.map(function (m) {
-            var tv = int(150, 320) * 1e6, d = int(-80, 120) * 1e5, b = int(0, 3) * 4e6, so = int(0, 2) * 5e6;
-            return { id: m.id, name: m.name, teamValue: tv, teamValueDelta: d, bought: b, sold: so, transfers: int(0, 5), transferPlus: d - b + so };
-          }).sort(function (a, b) { return b.transferPlus - a.transferPlus; }) });
+            var kp = int(-50, 120) * 1e5, tr = int(-40, 60) * 1e5;
+            return { id: m.id, name: m.name, teamValue: int(150, 320) * 1e6, kept: kp, trading: tr, total: kp + tr, transfers: int(0, 5) };
+          }).sort(function (a, b) { return b.total - a.total; }), from: new Date(Date.now() - 8 * 864e5).toISOString(), to: new Date(Date.now() - 864e5).toISOString(), fromDay: 10, toDay: 11 });
         }
         if (path === '/api/playernews') {
           return copy({ found: true, items: [{ title: 'Trainer lobt Trainingsleistung', url: 'https://www.ligainsider.de/', at: new Date(Date.now() - 3600000).toISOString() },
