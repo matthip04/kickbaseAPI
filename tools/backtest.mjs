@@ -115,23 +115,26 @@ const run = (P) => { for (const r of rows) r.fc = playerForecast(r.past, r.meta,
 const old = run({ ...MODEL, dvpW: 0, minW: 0, penK: 1e9 });
 const cur = run(MODEL);
 let best = null;
-for (const decay of [0.75, 0.85, 0.95])
-  for (const coreK of [1, 2, 4])
-    for (const goalK of [4, 6, 10])
-      for (const dvpW of [0, 0.5, 1])
-        for (const minW of [0, 0.5, 1])
-          for (const penK of [2, 4, 1e9]) {
-            const P = { ...MODEL, decay, coreK, goalK, dvpW, minW, penK };
-            const s = run(P);
-            if (!best || s.mae < best.s.mae) best = { P, s };
-          }
+const tried = [];
+for (const decay of [0.85, 0.95])
+  for (const coreK of [2, 4])
+    for (const goalK of [10, 16])
+      for (const dvpW of [0.5, 1])
+        for (const cardK of [0, 4, 8, 16]) {
+          const P = { ...MODEL, decay, coreK, goalK, dvpW, cardK };
+          const s = run(P);
+          tried.push({ decay, coreK, goalK, dvpW, cardK, mae: +s.mae.toFixed(2), corr: +s.corr.toFixed(4) });
+          if (!best || s.mae < best.s.mae) best = { P, s };
+        }
+const ohneKarten = run({ ...best.P, cardK: 0 });
 const result = {
   faelle: rows.length,
   tage: FROM + '–' + Math.min(TO, d.mdDay),
   schnitt: base,
   bisher: old,
   aktuell: cur,
-  beste: { decay: best.P.decay, coreK: best.P.coreK, goalK: best.P.goalK, dvpW: best.P.dvpW, minW: best.P.minW, penK: best.P.penK, ...best.s },
+  beste: { decay: best.P.decay, coreK: best.P.coreK, goalK: best.P.goalK, dvpW: best.P.dvpW, minW: best.P.minW, penK: best.P.penK, cardK: best.P.cardK, ...best.s },
+  besteOhneKarten: ohneKarten,
 };
 await fs.writeFile(path.join(DIR, 'bt-result.json'), JSON.stringify(result, null, 2));
 console.log(JSON.stringify(result, null, 2));

@@ -33,7 +33,7 @@ const HEADERS = { accept: 'application/json', 'accept-language': 'de-DE,de;q=0.9
 const ROLE = { 5: 'start', 3: 'sub', 4: 'bench' };
 const POS = { 1: 'TW', 2: 'ABW', 3: 'MF', 4: 'ST' };
 // Key-Event-Codes aus den Kickbase-Matchdaten: 1 Tor, 3 Vorlage, 4 Gelb, 8 eingewechselt, 9 ausgewechselt
-const KEY_CODES = { 1: 'goal', 3: 'assist', 4: 'yellow', 8: 'in', 9: 'out' };
+const KEY_CODES = { 1: 'goal', 3: 'assist', 4: 'yellow', 5: 'yellowred', 6: 'red', 8: 'in', 9: 'out' };
 const MAX_MATCH_MS = 4 * 3600 * 1000;
 
 class HttpError extends Error {
@@ -986,6 +986,16 @@ const GOAL_PRIOR = { 1: 0, 2: 0.05, 3: 0.12, 4: 0.3 };
 const ASSIST_PRIOR = { 1: 0.01, 2: 0.07, 3: 0.12, 4: 0.12 };
 const START_CHANCE = { sicher: 0.92, wackelt: 0.6, alternative: 0.25, raus: 0.06 };
 const PEN_EVENTS = new Set([87, 3351, 4045]); // "Elfmeter verwandelt"
+// Karten (Kickbase-Werte aus echten Spielen): Gelb −10, Gelb-Rot −50 (zusätzlich zur Gelben), Rot −75.
+// Grundquoten pro Startelf-Einsatz aus Spieltag 1–14 (Codes in performance.k: 4 Gelb, 5 Gelb-Rot, 6 Rot).
+const CARD_PTS = { y: -10, yr: -50, r: -75 };
+const YELLOW_PRIOR = { 1: 0.04, 2: 0.176, 3: 0.151, 4: 0.088 };
+const YR_PRIOR = { 1: 0.001, 2: 0.0066, 3: 0.003, 4: 0.0045 };
+const RED_PRIOR = { 1: 0.001, 2: 0.0057, 3: 0.002, 4: 0.001 };
+function cardsOf(k) {
+  const y = k.filter((v) => v === 4).length, yr = k.filter((v) => v === 5).length, r = k.filter((v) => v === 6).length;
+  return { y, yr, r, pts: y * CARD_PTS.y + yr * CARD_PTS.yr + r * CARD_PTS.r };
+}
 const MODEL = {
   // eingestellt per Rückrechnung Spieltag 5–14 (1.926 Startelf-Einsätze, tools/backtest.mjs)
   decay: 0.85, // Gewicht pro älterem Spiel
@@ -995,6 +1005,7 @@ const MODEL = {
   dvpK: 4, // Gegner-Faktor: so viele Spiele Richtung Ligaschnitt ziehen
   minW: 0, // Spielminuten vor dem Spiel: brachte in der Rückrechnung nichts, wirkt nur live für die Restzeit
   penK: 2, // Elfmeterquote: so viele Spiele Richtung 0 ziehen
+  cardK: 8, // Kartenquote: so viele Spiele Richtung Positions-Normalwert ziehen (0 = Karten nicht getrennt rechnen)
   calib: { 1: 6, 2: 7, 3: 10, 4: 3 }, // Ausgleich je Position (mittlere Abweichung in der Rückrechnung)
 };
 
@@ -1024,9 +1035,9 @@ function parsePerf(r) {
 }
 
 // Punkte eines Einsatzes ohne Tore, Vorlagen und Ergebnis-Boni
-function coreOf(p, pos, gf, ga, share, ng, na) {
+function coreOf(p, pos, gf, ga, share, ng, na, cardPts) {
   const bonus = 15 * Math.sign(gf - ga) + (ga === 0 ? CLEAN_PTS[pos] * (pos <= 2 ? 1 : share) : 0);
-  return p - bonus - ng * GOAL_PTS[pos] - na * ASSIST_PTS[pos];
+  return p - bonus - ng * GOAL_PTS[pos] - na * ASSIST_PTS[pos] - (cardPts || 0);
 }
 
 function teamRatings(md, beforeDay) {
@@ -1072,7 +1083,7 @@ function buildDvp(md, tcDays, posOf, beforeDay) {
           const pos = posOf[String(x.i)];
           if (!pos || Number(x.mdst) !== 5 || x.p == null) continue;
           const k = Array.isArray(x.k) ? x.k.map(Number) : [];
-          const c = coreOf(Number(x.p), pos, gf, ga, 0.85, k.filter((v) => v === 1).length, k.filter((v) => v === 3).length);
+          const c = coreOf(Number(x.p), pos, gf, ga, 0.85, k.filter((v) => v === 1).length, k.filter((v) => v === 3).length, cardsOf(k).pts);
           (sums[pos] = sums[pos] || []).push(c);
         }
         for (const pos in sums) {
@@ -1119,14 +1130,17 @@ function playerForecast(perf, meta, ctx, P) {
   const pensByDay = (ctx.pens && ctx.pens.byDay) || {};
 
   // Basis pro Einsatz (auf 90 Min. hochgerechnet, so stark wie minW), neuere Spiele stärker
-  let sw = 0, sc = 0, goals = 0, assists = 0, pens = 0, shareW = 0, shareSum = 0;
+  let sw = 0, sc = 0, goals = 0, assists = 0, pens = 0, shareW = 0, shareSum = 0, ys = 0, yrs = 0, rs = 0;
+  const sepCards = P.cardK > 0;
   starts.forEach((g, i) => {
     const mine = g.team === g.home;
     const gf = mine ? g.hg : g.ag, ga = mine ? g.ag : g.hg;
     const share = Math.min(1, g.min / 90);
     const ng = g.k.filter((k) => k === 1).length, na = g.k.filter((k) => k === 3).length;
     const np = Math.min(ng, pensByDay[g.day] || 0);
-    const core = coreOf(g.p, pos, gf, ga, share, ng, na) / Math.pow(Math.max(0.4, share), P.minW);
+    const c = cardsOf(g.k);
+    ys += c.y; yrs += c.yr; rs += c.r;
+    const core = coreOf(g.p, pos, gf, ga, share, ng, na, sepCards ? c.pts : 0) / Math.pow(Math.max(0.4, share), P.minW);
     const w = Math.pow(P.decay, starts.length - 1 - i);
     sw += w; sc += w * core;
     goals += ng - np; assists += na; pens += np;
@@ -1140,6 +1154,12 @@ function playerForecast(perf, meta, ctx, P) {
   const gRate = (goals + P.goalK * GOAL_PRIOR[pos]) / (n + P.goalK);
   const aRate = (assists + P.goalK * ASSIST_PRIOR[pos]) / (n + P.goalK);
   const pRate = pens / (n + P.penK);
+  // Karten: eigene Quote Richtung Positions-Normalwert; wer oft Gelb sieht, fliegt auch öfter vom Platz
+  const yRate = (ys + P.cardK * YELLOW_PRIOR[pos]) / (n + P.cardK || 1);
+  const hot = YELLOW_PRIOR[pos] ? yRate / YELLOW_PRIOR[pos] : 1;
+  const yrRate = (yrs + P.cardK * YR_PRIOR[pos] * hot) / (n + P.cardK || 1);
+  const rRate = (rs + P.cardK * RED_PRIOR[pos] * hot) / (n + P.cardK || 1);
+  const seasonYellows = games.reduce((s, g) => s + g.k.filter((v) => v === 4).length, 0);
 
   // Gegner & Ergebnis
   let opp = null, home = null, res = { win: 0.37, draw: 0.26, loss: 0.37, cs: 0.27 }, atk = 1, lf = 1.5, la = 1.5, dv = 1;
@@ -1163,9 +1183,13 @@ function playerForecast(perf, meta, ctx, P) {
   const goalPts = (gRate * atk * GOAL_PTS[pos] + aRate * atk * ASSIST_PTS[pos]) * Math.pow(expShare, P.minW);
   const penPts = pRate * GOAL_PTS[pos];
   const resultPts = 15 * (res.win - res.loss);
+  // Kartenpunkte + bei Platzverweis verlorene Restzeit (im Schnitt rund ein Drittel des Spiels)
+  const cardPts = sepCards
+    ? yRate * CARD_PTS.y + yrRate * CARD_PTS.yr + rRate * CARD_PTS.r - (yrRate + rRate) * 0.35 * Math.max(0, core + goalPts)
+    : 0;
   const cleanPts = CLEAN_PTS[pos] * res.cs * (pos <= 2 ? 1 : expShare);
   const calib = (ctx.calib || P.calib)[pos] || 0;
-  const raw = core + goalPts + penPts + resultPts + cleanPts;
+  const raw = core + goalPts + penPts + resultPts + cleanPts + cardPts;
   const eStart = raw + calib;
 
   // Joker-Chance und -Punkte
@@ -1199,6 +1223,9 @@ function playerForecast(perf, meta, ctx, P) {
     pen: Math.round(penPts),
     result: Math.round(resultPts),
     clean: Math.round(cleanPts),
+    cards: Math.round(cardPts),
+    yPct: Math.round(yRate * 100),
+    yellows: seasonYellows,
     win: Math.round(res.win * 100),
     draw: Math.round(res.draw * 100),
     loss: Math.round(res.loss * 100),
@@ -2185,7 +2212,7 @@ body.egg-open{overflow:hidden}
     <p class="newsnote">Meldungen von LigaInsider zu Spielern aus euren Kadern. Ein Tipp öffnet den Artikel auf ligainsider.de.</p>
   </div>
   <p class="note" id="note" hidden></p>
-  <footer>Live-Punkte über die inoffizielle Kickbase-API. Tippe auf einen Manager für seine Elf, auf einen Spieler für alle Punkte-Ereignisse. Startelf-Prognose: LigaInsider, „fest“ erst wenn Kickbase die offizielle Aufstellung hat. Punkte-Prognose: selbst gerechnet. Vor dem Spiel aus Basisleistung ohne Tore, erwarteten Spielminuten, Gegner pro Position, Tor-/Vorlagenquote, Elfmetern, Heim/Auswärts, Ergebnis- und Zu-Null-Wahrscheinlichkeit, Startelf-Chance und Verletzung; im Spiel bisherige Punkte + Leistung für seine Restzeit + Sieg/Niederlage (±15) und Zu Null, gerechnet ab dem aktuellen Spielstand.</footer>
+  <footer>Live-Punkte über die inoffizielle Kickbase-API. Tippe auf einen Manager für seine Elf, auf einen Spieler für alle Punkte-Ereignisse. Startelf-Prognose: LigaInsider, „fest“ erst wenn Kickbase die offizielle Aufstellung hat. Punkte-Prognose: selbst gerechnet. Vor dem Spiel aus Basisleistung ohne Tore, erwarteten Spielminuten, Gegner pro Position, Tor-/Vorlagenquote, Elfmetern, Karten-Risiko, Heim/Auswärts, Ergebnis- und Zu-Null-Wahrscheinlichkeit, Startelf-Chance und Verletzung; im Spiel bisherige Punkte + Leistung für seine Restzeit + Sieg/Niederlage (±15) und Zu Null, gerechnet ab dem aktuellen Spielstand.</footer>
   <div class="egg" id="egg" hidden role="dialog" aria-modal="true" aria-labelledby="egg-title">
     <div class="egg-sheet">
       <div class="egg-top"><h2 id="egg-title">Akte</h2><button type="button" id="egg-close" aria-label="Schließen">×</button></div>
@@ -2291,7 +2318,9 @@ body.egg-open{overflow:hidden}
     var usual = p.fc && p.fc.mins ? p.fc.mins : 90;
     var mine = kout ? 0 : !played ? left * 0.15 : Math.max(Math.max(0, usual - mn), (90 - mn) * 0.3) / 90;
     mine = Math.min(mine, left);
-    var parts = { now: p.points, rest: avg * mine, result: 0, clean: 0, score: null, live: !!p.fc };
+    var parts = { now: p.points, rest: avg * mine, result: 0, clean: 0, card: 0, score: null, live: !!p.fc };
+    // Schon Gelb gesehen: Risiko Gelb-Rot (rund 9 % auf 90 Min., Kickbase −50 plus verlorene Restzeit)
+    if (!kout && keys.some(function (k) { return k.kind === 'yellow'; })) parts.card = -0.09 * left * (50 + avg * mine * 0.5);
     if (played && p.gf != null && p.ga != null) {
       parts.score = p.gf + ':' + p.ga;
       var from = kin && kin.min != null ? kin.min : 0;
@@ -2308,7 +2337,7 @@ body.egg-open{overflow:hidden}
         if (p.ga === 0 && CLEAN[p.pos]) parts.clean = Math.round(CLEAN[p.pos] * share);
       }
     }
-    return { total: parts.now + parts.rest + parts.result + parts.clean, parts: parts };
+    return { total: parts.now + parts.rest + parts.result + parts.clean + parts.card, parts: parts };
   }
   function outcome(l1, l2, g1, g2) {
     var pmf = function (l, k) { var f = Math.exp(-l); for (var i = 1; i <= k; i++) f *= l / i; return f; };
@@ -2632,12 +2661,15 @@ body.egg-open{overflow:hidden}
           (f.dvp && Math.abs(f.dvp - 1) >= 0.05 ? ' · Gegner ' + (f.dvp > 1 ? 'lässt viel zu' : 'lässt wenig zu') : '') +
           ' · Tore/Vorlagen ' + delta(f.goals) + (f.pen ? ' · Elfmeter ' + delta(f.pen) : '') +
           ' · Ergebnis ' + delta(f.result) + ' (S ' + f.win + ' / U ' + f.draw + ' / N ' + f.loss + ' %)' +
-          (f.clean ? ' · zu Null ' + delta(f.clean) + ' (' + f.cs + ' %)' : ''));
+          (f.clean ? ' · zu Null ' + delta(f.clean) + ' (' + f.cs + ' %)' : '') +
+          (f.cards <= -1 ? ' · Karten ' + delta(f.cards) + ' (Gelb-Risiko ' + f.yPct + ' %)' : ''));
+        if (f.yellows && f.yellows % 5 === 4) info.push('<b>' + f.yellows + ' Gelbe</b>: bei der nächsten Gelben ein Spiel gesperrt');
       }
       var xp = p.state === 'live' ? p.expParts : null;
       if (xp) {
         var bits = ['bisher ' + pts(xp.now)];
         if (Math.round(xp.rest)) bits.push('Restzeit ' + delta(Math.round(xp.rest)));
+        if (Math.round(xp.card)) bits.push('Gelb-Rot-Risiko ' + delta(Math.round(xp.card)));
         if (xp.score && xp.pw != null) {
           bits.push('Ergebnis ' + delta(Math.round(xp.result)) + ' (beim ' + xp.score + ': S ' + Math.round(xp.pw * 100) + ' / U ' + Math.round(xp.pd * 100) + ' / N ' + Math.round(xp.pl * 100) + ' %)');
           if (xp.clean >= 0.5) bits.push('zu Null ' + delta(Math.round(xp.clean)) + ' (' + Math.round(xp.pcs * 100) + ' %)');
@@ -3093,7 +3125,7 @@ body.egg-open{overflow:hidden}
           s11: pick(['sicher', 'sicher', 'sicher', 'wackelt', 'alternative', 'raus']) };
         var core = int(30, 120), gp = int(5, 40), rs = int(-6, 8), cl = pos <= 2 ? int(5, 15) : int(0, 5);
         meta[id].fc = { pStart: 0.92, pSub: 0.4, eStart: core + gp + rs + cl, eSub: 25, perf: core + gp, core: core, goals: gp, result: rs, clean: cl,
-          win: 45, draw: 25, loss: 30, cs: 28, opp: 'BVB', home: rnd() < 0.5, starts: 10, lf: 1.6, la: 1.3, mins: 78, dvp: 1.12, pen: 0 };
+          win: 45, draw: 25, loss: 30, cs: 28, opp: 'BVB', home: rnd() < 0.5, starts: 10, lf: 1.6, la: 1.3, mins: 78, dvp: 1.12, pen: 0, cards: -4, yPct: 34, yellows: 4 };
         live[id] = player(id, meta[id], byTeam[club]);
         return id;
       });
