@@ -66,7 +66,7 @@ function cached(key, ttl, fn) {
         throw err;
       },
     );
-  memo.set(key, { pending });
+  memo.set(key, { pending, val: hit ? hit.val : undefined, at: hit ? hit.at : undefined }); // alter Wert bleibt lesbar
   if (memo.size > 5000) for (const [k, v] of memo) if (!v.pending && v.exp < now) memo.delete(k);
   return pending;
 }
@@ -319,6 +319,12 @@ async function overview(kb, env, dayParam) {
   if (day === currentDay) {
     const s11 = await insiderLineups(kb, league, Object.keys(players), players);
     for (const id in s11) if (players[id]) players[id] = { ...players[id], s11: s11[id] };
+    try {
+      const fc = await forecasts(kb, league, md, day, players);
+      for (const id in fc) if (players[id]) players[id] = { ...players[id], fc: fc[id] };
+    } catch (e) {
+      console.error('[prognose] ' + e.message);
+    }
   }
 
   return {
@@ -954,6 +960,185 @@ async function calibrate(kb, env, request) {
 }
 
 // ---------------------------------------------------------------- Debug
+
+// ---------------------------------------------------------------- Punkte-Prognose vor dem Spiel
+//
+// Pro Spieler aus seinen Bundesliga-Spielen dieser Saison (/v4/competitions/{cid}/players/{pid}/performance):
+//   Basis      = Punkte in Startelf-Spielen OHNE Tore, Vorlagen, Sieg/Niederlage und Zu-Null-Bonus,
+//                neuere Spiele stärker gewichtet, bei wenigen Spielen Richtung 60 % seines Schnitts gezogen.
+//                → ein Abwehrspieler mit einem Glückstor wird nicht hochgerechnet.
+//   Tore/Vorl. = seine Tor- und Vorlagenquote pro Startelf-Spiel, stark Richtung Positions-Normalwert gezogen,
+//                mal Abwehrschwäche des Gegners und Heim/Auswärts, mal Kickbase-Wert (Tor ABW 100, MF 90, ST 80 …).
+//   Ergebnis   = Sieg/Remis/Niederlage und Zu-Null-Wahrscheinlichkeit per Poisson aus den Toren aller
+//                bisherigen Saisonspiele (Angriff/Abwehr beider Teams, Heimvorteil).
+//   Einsatz    = Startelf-Chance (LigaInsider, Verletzung/Sperre von Kickbase) und Joker-Chance aus seiner Historie.
+
+const GOAL_PTS = { 1: 112, 2: 112, 3: 102, 4: 92 }; // Tor + Schuss aufs Tor (TW grob wie ABW)
+const ASSIST_PTS = { 1: 55, 2: 55, 3: 45, 4: 45 }; // Vorlage + "Absichtliche Vorlage"-Bonus
+const CLEAN_PTS = { 1: 50, 2: 30, 3: 20, 4: 10 };
+const GOAL_PRIOR = { 1: 0, 2: 0.05, 3: 0.13, 4: 0.32 };
+const ASSIST_PRIOR = { 1: 0.01, 2: 0.07, 3: 0.12, 4: 0.12 };
+const START_CHANCE = { sicher: 0.92, wackelt: 0.6, alternative: 0.25, raus: 0.06 };
+
+function perfOf(kb, league, id) {
+  return cached('perf:' + id, 6 * 3600 * 1000, async () => {
+    const r = await kb.get('/v4/competitions/' + league.cid + '/players/' + encodeURIComponent(id) + '/performance');
+    const seasons = r.it || [];
+    const cur = seasons[seasons.length - 1] || { ph: [] };
+    return (cur.ph || [])
+      .filter((x) => Number(x.mdst) === 2)
+      .map((x) => ({
+        day: num(x.day),
+        p: x.p == null ? null : Number(x.p),
+        min: parseInt(String(x.mp || '0'), 10) || 0,
+        st: num(x.st),
+        team: str(x.pt),
+        home: str(x.t1),
+        hg: num(x.t1g),
+        ag: num(x.t2g),
+        k: Array.isArray(x.k) ? x.k.map(Number) : [],
+      }));
+  });
+}
+
+function teamRatings(md) {
+  const done = [];
+  for (const g of md.it || []) for (const m of g.it || []) if (Number(m.st) === 2 && m.t1g != null) done.push(m);
+  if (!done.length) return null;
+  let hs = 0, as = 0;
+  const t = {};
+  const add = (id, gf, ga) => {
+    const x = (t[id] = t[id] || { gf: 0, ga: 0, n: 0 });
+    x.gf += gf; x.ga += ga; x.n++;
+  };
+  for (const m of done) {
+    hs += Number(m.t1g); as += Number(m.t2g);
+    add(String(m.t1), Number(m.t1g), Number(m.t2g));
+    add(String(m.t2), Number(m.t2g), Number(m.t1g));
+  }
+  const muH = hs / done.length, muA = as / done.length, mu = (muH + muA) / 2;
+  const K = 3;
+  const att = (id) => { const x = t[id] || { gf: 0, n: 0 }; return (x.gf + K * mu) / (x.n + K) / mu; };
+  const def = (id) => { const x = t[id] || { ga: 0, n: 0 }; return (x.ga + K * mu) / (x.n + K) / mu; };
+  return { mu, muH, muA, att, def };
+}
+
+function poissonOutcome(l1, l2) {
+  const pmf = (l, k) => { let f = Math.exp(-l); for (let i = 1; i <= k; i++) f *= l / i; return f; };
+  let w = 0, d = 0, l = 0;
+  for (let a = 0; a <= 10; a++) for (let b = 0; b <= 10; b++) {
+    const pr = pmf(l1, a) * pmf(l2, b);
+    if (a > b) w += pr; else if (a === b) d += pr; else l += pr;
+  }
+  return { win: w, draw: d, loss: l, cs: Math.exp(-l2) };
+}
+
+function playerForecast(perf, meta, ctx) {
+  const pos = num(meta.pos) || 3;
+  const avg = num(meta.avg) || 0;
+  const games = perf.filter((g) => g.team === meta.teamId || !meta.teamId);
+  const starts = games.filter((g) => g.st === 5 && g.p != null);
+  const subs = games.filter((g) => g.st === 3 && g.p != null);
+  const benched = games.filter((g) => g.st === 4);
+  // Basis ohne Tore/Vorlagen/Ergebnis-Boni, neuere Spiele stärker
+  let sw = 0, sc = 0, goals = 0, assists = 0, mins = 0;
+  starts.forEach((g, i) => {
+    const mine = g.team === g.home;
+    const gf = mine ? g.hg : g.ag, ga = mine ? g.ag : g.hg;
+    const share = Math.min(1, g.min / 90);
+    const bonus = 15 * Math.sign(gf - ga) + (ga === 0 ? CLEAN_PTS[pos] * (pos <= 2 ? 1 : share) : 0);
+    const ng = g.k.filter((k) => k === 1).length, na = g.k.filter((k) => k === 3).length;
+    const core = g.p - bonus - ng * GOAL_PTS[pos] - na * ASSIST_PTS[pos];
+    const w = Math.pow(0.85, starts.length - 1 - i);
+    sw += w; sc += w * core;
+    goals += ng; assists += na; mins += share;
+  });
+  const n = starts.length;
+  const prior = 0.6 * avg;
+  const core = (sc + 2 * prior) / (sw + 2);
+  const gRate = (goals + 6 * GOAL_PRIOR[pos]) / (n + 6);
+  const aRate = (assists + 6 * ASSIST_PRIOR[pos]) / (n + 6);
+  const share = n ? mins / n : 0.85;
+
+  // Gegner & Ergebnis
+  let opp = null, home = null, res = { win: 0.37, draw: 0.26, loss: 0.37, cs: 0.27 }, atk = 1;
+  const m = ctx.match;
+  if (m && ctx.ratings) {
+    home = String(m.t1) === meta.teamId;
+    const R = ctx.ratings;
+    const lh = R.muH * R.att(String(m.t1)) * R.def(String(m.t2));
+    const la = R.muA * R.att(String(m.t2)) * R.def(String(m.t1));
+    const o = poissonOutcome(lh, la);
+    res = home ? o : { win: o.loss, draw: o.draw, loss: o.win, cs: Math.exp(-lh) };
+    opp = home ? m.t2sy : m.t1sy;
+    atk = (home ? lh : la) / (R.mu * R.att(meta.teamId)); // Abwehr des Gegners + Heim/Auswärts
+  }
+  const goalPts = gRate * atk * GOAL_PTS[pos] + aRate * atk * ASSIST_PTS[pos];
+  const resultPts = 15 * (res.win - res.loss);
+  const cleanPts = CLEAN_PTS[pos] * res.cs * (pos <= 2 ? 1 : share);
+  const eStart = core + goalPts + resultPts + cleanPts;
+
+  // Joker-Chance und -Punkte
+  const pSub = (subs.length + 0.6) / (subs.length + benched.length + 2);
+  const subMean = subs.length ? subs.reduce((s, g) => s + g.p, 0) / subs.length : 0;
+  const eSub = (subMean * subs.length + 0.25 * eStart * 2) / (subs.length + 2);
+
+  // Startelf-Chance
+  let pStart = START_CHANCE[meta.s11];
+  if (pStart == null) {
+    const last = games.slice(-5);
+    pStart = last.length ? (last.filter((g) => g.st === 5).length + 0.7) / (last.length + 1) : 0.6;
+  }
+  const status = num(meta.status) || 0;
+  if (status === 1 || status === 8) pStart = 0;
+  else if (status === 2) pStart *= 0.75;
+  else if (status === 4) pStart *= 0.6;
+  const out = status === 1 || status === 8;
+
+  const r1 = (x) => Math.round(x * 10) / 10;
+  return {
+    exp: Math.round(out ? 0 : pStart * eStart + (1 - pStart) * pSub * eSub),
+    pStart: r1(pStart * 100) / 100,
+    pSub: out ? 0 : r1(pSub * 100) / 100,
+    eStart: Math.round(eStart),
+    eSub: Math.round(eSub),
+    perf: Math.round(core + goalPts), // Leistung über 90 Min. ohne Ergebnis-Boni (für die Restzeit im Spiel)
+    core: Math.round(core),
+    goals: Math.round(goalPts),
+    result: Math.round(resultPts),
+    clean: Math.round(cleanPts),
+    win: Math.round(res.win * 100),
+    draw: Math.round(res.draw * 100),
+    loss: Math.round(res.loss * 100),
+    cs: Math.round(res.cs * 100),
+    starts: n,
+    opp,
+    home,
+  };
+}
+
+async function forecasts(kb, league, md, day, players) {
+  const ratings = cached('ratings:' + league.cid + ':' + num(md.day), 30 * 60000, async () => teamRatings(md));
+  const R = await ratings;
+  const group = (md.it || []).find((g) => num(g.day) === day) || { it: [] };
+  const byTeam = {};
+  for (const m of group.it || []) { byTeam[String(m.t1)] = m; byTeam[String(m.t2)] = m; }
+  const ids = Object.keys(players);
+  const missing = ids.filter((id) => !isFresh('perf:' + id));
+  if (missing.length) mapLimit(missing, 3, (id) => perfOf(kb, league, id).catch(() => null)).catch(() => {});
+  const out = {};
+  for (const id of ids) {
+    const hit = memo.get('perf:' + id);
+    if (!hit || !Array.isArray(hit.val)) continue; // noch nicht geladen → Seite rechnet vorerst grob
+    const meta = players[id];
+    try {
+      out[id] = playerForecast(hit.val, meta, { ratings: R, match: byTeam[meta.teamId] });
+    } catch (e) {
+      console.error('[prognose] ' + id + ': ' + e.message);
+    }
+  }
+  return out;
+}
 
 // ---------------------------------------------------------------- LigaInsider: Startelf-Prognose + News
 //
@@ -1784,7 +1969,7 @@ body.egg-open{overflow:hidden}
     <p class="newsnote">Meldungen von LigaInsider zu Spielern aus euren Kadern. Ein Tipp öffnet den Artikel auf ligainsider.de.</p>
   </div>
   <p class="note" id="note" hidden></p>
-  <footer>Live-Punkte über die inoffizielle Kickbase-API. Tippe auf einen Manager für seine Elf, auf einen Spieler für alle Punkte-Ereignisse. Startelf-Prognose: LigaInsider, „fest“ erst wenn Kickbase die offizielle Aufstellung hat. Punkte-Prognose: selbst gerechnet. Vor dem Spiel Saisonschnitt × Startelf-Chance; im Spiel bisherige Punkte + Schnitt für die Restzeit + Sieg/Niederlage (±15) und Zu-Null-Bonus, falls es beim aktuellen Stand bleibt.</footer>
+  <footer>Live-Punkte über die inoffizielle Kickbase-API. Tippe auf einen Manager für seine Elf, auf einen Spieler für alle Punkte-Ereignisse. Startelf-Prognose: LigaInsider, „fest“ erst wenn Kickbase die offizielle Aufstellung hat. Punkte-Prognose: selbst gerechnet. Vor dem Spiel aus Basisleistung ohne Tore, Tor-/Vorlagenquote, Gegner, Heim/Auswärts, Ergebnis- und Zu-Null-Wahrscheinlichkeit, Startelf-Chance und Verletzung; im Spiel bisherige Punkte + Schnitt für die Restzeit + Sieg/Niederlage (±15) und Zu-Null-Bonus, falls es beim aktuellen Stand bleibt.</footer>
   <div class="egg" id="egg" hidden role="dialog" aria-modal="true" aria-labelledby="egg-title">
     <div class="egg-sheet">
       <div class="egg-top"><h2 id="egg-title">Akte</h2><button type="button" id="egg-close" aria-label="Schließen">×</button></div>
@@ -1851,6 +2036,7 @@ body.egg-open{overflow:hidden}
   var FIT = { 1: 'verletzt', 2: 'angeschlagen', 4: 'Aufbautraining', 8: 'Rotsperre' };
   function chance(p) {
     if (p.role === 'start') return 1;
+    if (p.fc && !p.role) return p.fc.pStart;
     if (p.role === 'bench' || p.role === 'sub') return 0.15;
     if (p.status === 1 || p.status === 8) return 0;
     var f = { sicher: 1, wackelt: 0.65, alternative: 0.3, raus: 0.08 }[p.s11];
@@ -1868,8 +2054,16 @@ body.egg-open{overflow:hidden}
   function forecast(p) {
     var avg = p.avg || 0;
     if (p.state === 'done') return { total: p.points, parts: null };
-    if (p.state !== 'live') return { total: avg * chance(p), parts: null };
-    if (!p.loaded) return { total: avg * chance(p), parts: null };
+    if (p.state !== 'live') {
+      if (p.fc) {
+        var ps = chance(p), sub = p.fc.pSub;
+        if (p.role === 'bench' || p.role === 'sub') { ps = 0; sub = Math.max(sub, 0.5); }
+        return { total: ps * p.fc.eStart + (1 - ps) * sub * p.fc.eSub, parts: null };
+      }
+      return { total: avg * chance(p), parts: null };
+    }
+    if (!p.loaded) return { total: (p.fc ? p.fc.eStart : avg) * chance(p), parts: null };
+    if (p.fc) avg = p.fc.perf; // Leistung ohne Ergebnis-Boni für die Restzeit
     var keys = p.keys || [];
     var kin = keys.filter(function (k) { return k.kind === 'in'; })[0];
     var kout = keys.filter(function (k) { return k.kind === 'out' || k.kind === 'red' || k.kind === 'yellowred'; })[0];
@@ -2031,7 +2225,7 @@ body.egg-open{overflow:hidden}
         minute: (lv && lv.minute) || (match && match.minute) || '',
         kickoff: (match && match.kickoff) || (lv && lv.kickoff) || null,
         role: lv ? lv.role : null, keys: lv ? lv.keys : [], events: lv ? lv.events : [], loaded: !!lv,
-        avg: meta.avg == null ? null : meta.avg, status: meta.status || 0, s11: meta.s11 || null,
+        avg: meta.avg == null ? null : meta.avg, status: meta.status || 0, s11: meta.s11 || null, fc: meta.fc || null,
         gf: match && match.state !== 'upcoming' ? Number((match.home.id === teamId ? match.home.goals : match.away.goals) || 0) : null,
         ga: match && match.state !== 'upcoming' ? Number((match.home.id === teamId ? match.away.goals : match.home.goals) || 0) : null
       };
@@ -2195,6 +2389,14 @@ body.egg-open{overflow:hidden}
       if (p.avg != null) {
         if (p.state === 'done' || p.exp == null || p.exp === p.avg) info.push('Schnitt <b>' + pts(p.avg) + '</b>');
         else info.push('Prognose ≈ <b>' + pts(p.exp) + '</b> (Schnitt ' + pts(p.avg) + ')');
+      }
+      var f = p.state === 'upcoming' ? p.fc : null;
+      if (f) {
+        var pct = function (x) { return Math.round(x * 100) + ' %'; };
+        info.push('Startelf ' + pct(p.role === 'start' ? 1 : p.role ? 0 : f.pStart) + (f.opp ? ' · gegen ' + esc(f.opp) + (f.home ? ' (H)' : ' (A)') : ''));
+        info.push('Wenn er startet ≈ ' + pts(f.eStart) + ': Basis ' + pts(f.core) + ' · Tore/Vorlagen ' + delta(f.goals) +
+          ' · Ergebnis ' + delta(f.result) + ' (S ' + f.win + ' / U ' + f.draw + ' / N ' + f.loss + ' %)' +
+          (f.clean ? ' · zu Null ' + delta(f.clean) + ' (' + f.cs + ' %)' : ''));
       }
       var xp = p.state === 'live' ? p.expParts : null;
       if (xp) {
@@ -2648,6 +2850,9 @@ body.egg-open{overflow:hidden}
         var id = String(n++), club = pick(CLUBS);
         meta[id] = { name: pick(SUR), pos: pos, teamId: club, avg: int(40, 190), status: rnd() < 0.05 ? 1 : 0,
           s11: pick(['sicher', 'sicher', 'sicher', 'wackelt', 'alternative', 'raus']) };
+        var core = int(30, 120), gp = int(5, 40), rs = int(-6, 8), cl = pos <= 2 ? int(5, 15) : int(0, 5);
+        meta[id].fc = { pStart: 0.92, pSub: 0.4, eStart: core + gp + rs + cl, eSub: 25, perf: core + gp, core: core, goals: gp, result: rs, clean: cl,
+          win: 45, draw: 25, loss: 30, cs: 28, opp: 'BVB', home: rnd() < 0.5, starts: 10 };
         live[id] = player(id, meta[id], byTeam[club]);
         return id;
       });
