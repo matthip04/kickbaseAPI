@@ -3093,7 +3093,7 @@ body.egg-open{overflow:hidden}
           s11: pick(['sicher', 'sicher', 'sicher', 'wackelt', 'alternative', 'raus']) };
         var core = int(30, 120), gp = int(5, 40), rs = int(-6, 8), cl = pos <= 2 ? int(5, 15) : int(0, 5);
         meta[id].fc = { pStart: 0.92, pSub: 0.4, eStart: core + gp + rs + cl, eSub: 25, perf: core + gp, core: core, goals: gp, result: rs, clean: cl,
-          win: 45, draw: 25, loss: 30, cs: 28, opp: 'BVB', home: rnd() < 0.5, starts: 10 };
+          win: 45, draw: 25, loss: 30, cs: 28, opp: 'BVB', home: rnd() < 0.5, starts: 10, lf: 1.6, la: 1.3, mins: 78, dvp: 1.12, pen: 0 };
         live[id] = player(id, meta[id], byTeam[club]);
         return id;
       });
