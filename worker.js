@@ -320,7 +320,7 @@ async function overview(kb, env, dayParam) {
     const s11 = await insiderLineups(kb, league, Object.keys(players), players);
     for (const id in s11) if (players[id]) players[id] = { ...players[id], s11: s11[id] };
     try {
-      const fc = await forecasts(kb, league, md, day, players);
+      const fc = await forecasts(kb, league, md, day, players, env);
       for (const id in fc) if (players[id]) players[id] = { ...players[id], fc: fc[id] };
     } catch (e) {
       console.error('[prognose] ' + e.message);
@@ -967,45 +967,73 @@ async function calibrate(kb, env, request) {
 //   Basis      = Punkte in Startelf-Spielen OHNE Tore, Vorlagen, Sieg/Niederlage und Zu-Null-Bonus,
 //                neuere Spiele stärker gewichtet, bei wenigen Spielen Richtung 60 % seines Schnitts gezogen.
 //                → ein Abwehrspieler mit einem Glückstor wird nicht hochgerechnet.
-//   Tore/Vorl. = seine Tor- und Vorlagenquote pro Startelf-Spiel, stark Richtung Positions-Normalwert gezogen,
+//   Minuten    = Basis pro 90 Min. × erwartete Spielzeit (Schnitt der letzten Startelf-Einsätze).
+//   Gegner     = wie viele Basis-Punkte der Gegner Spielern dieser Position im Schnitt zulässt
+//                (aus allen Teamcenter-Daten der Saison, Richtung Ligaschnitt gezogen).
+//   Tore/Vorl. = Tor- und Vorlagenquote aus dem Spiel heraus, stark Richtung Positions-Normalwert gezogen,
 //                mal Abwehrschwäche des Gegners und Heim/Auswärts, mal Kickbase-Wert (Tor ABW 100, MF 90, ST 80 …).
+//   Elfmeter   = verwandelte Elfmeter pro Startelf-Spiel (Elfmeterschützen), getrennt von den übrigen Toren.
 //   Ergebnis   = Sieg/Remis/Niederlage und Zu-Null-Wahrscheinlichkeit per Poisson aus den Toren aller
 //                bisherigen Saisonspiele (Angriff/Abwehr beider Teams, Heimvorteil).
 //   Einsatz    = Startelf-Chance (LigaInsider, Verletzung/Sperre von Kickbase) und Joker-Chance aus seiner Historie.
+//   Abgleich   = je Position ein Ausgleich, der sich aus mitgeschriebenen Prognosen vs. echten Punkten nachstellt.
+// Die Stellschrauben in MODEL sind per Rückrechnung (tools/backtest.mjs) auf Spieltag 5–14 eingestellt.
 
 const GOAL_PTS = { 1: 112, 2: 112, 3: 102, 4: 92 }; // Tor + Schuss aufs Tor (TW grob wie ABW)
 const ASSIST_PTS = { 1: 55, 2: 55, 3: 45, 4: 45 }; // Vorlage + "Absichtliche Vorlage"-Bonus
 const CLEAN_PTS = { 1: 50, 2: 30, 3: 20, 4: 10 };
-const GOAL_PRIOR = { 1: 0, 2: 0.05, 3: 0.13, 4: 0.32 };
+const GOAL_PRIOR = { 1: 0, 2: 0.05, 3: 0.12, 4: 0.3 };
 const ASSIST_PRIOR = { 1: 0.01, 2: 0.07, 3: 0.12, 4: 0.12 };
-// Feinabgleich aus Rückrechnung Spieltag 12–14 (582 Startelf-Einsätze): so viel lag die Prognose im Schnitt zu niedrig
-const CALIB = { 1: -6, 2: 7, 3: 10, 4: 6 };
 const START_CHANCE = { sicher: 0.92, wackelt: 0.6, alternative: 0.25, raus: 0.06 };
+const PEN_EVENTS = new Set([87, 3351, 4045]); // "Elfmeter verwandelt"
+const MODEL = {
+  decay: 0.85, // Gewicht pro älterem Spiel
+  coreK: 2, // so viele "Spiele" Richtung 60 % des Schnitts ziehen
+  goalK: 6, // so viele "Spiele" Richtung Positions-Torquote ziehen
+  dvpW: 0.5, // wie stark der Gegner-pro-Position-Faktor wirkt (0 = gar nicht)
+  dvpK: 4, // Gegner-Faktor: so viele Spiele Richtung Ligaschnitt ziehen
+  minW: 0.5, // wie stark erwartete Spielminuten wirken (0 = gar nicht, 1 = voll pro 90 Min.)
+  penK: 4, // Elfmeterquote: so viele Spiele Richtung 0 ziehen
+  calib: { 1: -6, 2: 7, 3: 10, 4: 6 }, // Ausgleich je Position (Rückrechnung)
+};
 
 function perfOf(kb, league, id) {
   return cached('perf:' + id, 6 * 3600 * 1000, async () => {
     const r = await kb.get('/v4/competitions/' + league.cid + '/players/' + encodeURIComponent(id) + '/performance');
-    const seasons = r.it || [];
-    const cur = seasons[seasons.length - 1] || { ph: [] };
-    return (cur.ph || [])
-      .filter((x) => Number(x.mdst) === 2)
-      .map((x) => ({
-        day: num(x.day),
-        p: x.p == null ? null : Number(x.p),
-        min: parseInt(String(x.mp || '0'), 10) || 0,
-        st: num(x.st),
-        team: str(x.pt),
-        home: str(x.t1),
-        hg: num(x.t1g),
-        ag: num(x.t2g),
-        k: Array.isArray(x.k) ? x.k.map(Number) : [],
-      }));
+    return parsePerf(r);
   });
 }
 
-function teamRatings(md) {
+function parsePerf(r) {
+  const seasons = (r && r.it) || [];
+  const cur = seasons[seasons.length - 1] || { ph: [] };
+  return (cur.ph || [])
+    .filter((x) => Number(x.mdst) === 2)
+    .map((x) => ({
+      day: num(x.day),
+      p: x.p == null ? null : Number(x.p),
+      min: parseInt(String(x.mp || '0'), 10) || 0,
+      st: num(x.st),
+      team: str(x.pt),
+      home: str(x.t1),
+      hg: num(x.t1g),
+      ag: num(x.t2g),
+      k: Array.isArray(x.k) ? x.k.map(Number) : [],
+    }));
+}
+
+// Punkte eines Einsatzes ohne Tore, Vorlagen und Ergebnis-Boni
+function coreOf(p, pos, gf, ga, share, ng, na) {
+  const bonus = 15 * Math.sign(gf - ga) + (ga === 0 ? CLEAN_PTS[pos] * (pos <= 2 ? 1 : share) : 0);
+  return p - bonus - ng * GOAL_PTS[pos] - na * ASSIST_PTS[pos];
+}
+
+function teamRatings(md, beforeDay) {
   const done = [];
-  for (const g of md.it || []) for (const m of g.it || []) if (Number(m.st) === 2 && m.t1g != null) done.push(m);
+  for (const g of md.it || []) {
+    if (beforeDay && num(g.day) >= beforeDay) continue;
+    for (const m of g.it || []) if (Number(m.st) === 2 && m.t1g != null) done.push(m);
+  }
   if (!done.length) return null;
   let hs = 0, as = 0;
   const t = {};
@@ -1025,60 +1053,119 @@ function teamRatings(md) {
   return { mu, muH, muA, att, def };
 }
 
-function poissonOutcome(l1, l2) {
-  const pmf = (l, k) => { let f = Math.exp(-l); for (let i = 1; i <= k; i++) f *= l / i; return f; };
-  let w = 0, d = 0, l = 0;
-  for (let a = 0; a <= 10; a++) for (let b = 0; b <= 10; b++) {
-    const pr = pmf(l1, a) * pmf(l2, b);
-    if (a > b) w += pr; else if (a === b) d += pr; else l += pr;
+// Gegner pro Position: Basis-Punkte, die Startelf-Spieler einer Position gegen dieses Team holen.
+// tcDays = { tag: { teamId: teamcenter-Liste } }, posOf = { spielerId: 1..4 }
+function buildDvp(md, tcDays, posOf, beforeDay) {
+  const per = {}; // per[opp][pos] = [Spiel-Mittelwerte]
+  const league = { 1: [], 2: [], 3: [], 4: [] };
+  for (const g of md.it || []) {
+    const day = num(g.day);
+    if (!tcDays[day] || (beforeDay && day >= beforeDay)) continue;
+    for (const m of g.it || []) {
+      if (Number(m.st) !== 2 || m.t1g == null) continue;
+      for (const [tid, opp, gf, ga] of [[String(m.t1), String(m.t2), +m.t1g, +m.t2g], [String(m.t2), String(m.t1), +m.t2g, +m.t1g]]) {
+        const list = tcDays[day][tid];
+        if (!list) continue;
+        const sums = {};
+        for (const x of list) {
+          const pos = posOf[String(x.i)];
+          if (!pos || Number(x.mdst) !== 5 || x.p == null) continue;
+          const k = Array.isArray(x.k) ? x.k.map(Number) : [];
+          const c = coreOf(Number(x.p), pos, gf, ga, 0.85, k.filter((v) => v === 1).length, k.filter((v) => v === 3).length);
+          (sums[pos] = sums[pos] || []).push(c);
+        }
+        for (const pos in sums) {
+          const mean = sums[pos].reduce((a, b) => a + b, 0) / sums[pos].length;
+          ((per[opp] = per[opp] || {})[pos] = per[opp][pos] || []).push(mean);
+          league[pos].push(mean);
+        }
+      }
+    }
   }
-  return { win: w, draw: d, loss: l, cs: Math.exp(-l2) };
+  const avg = {};
+  for (const pos in league) avg[pos] = league[pos].length ? league[pos].reduce((a, b) => a + b, 0) / league[pos].length : null;
+  return (opp, pos, K) => {
+    const L = avg[pos];
+    if (!L || L <= 5) return 1;
+    const xs = (per[opp] && per[opp][pos]) || [];
+    const m = (xs.reduce((a, b) => a + b, 0) + K * L) / (xs.length + K);
+    return Math.max(0.5, Math.min(1.6, m / L));
+  };
 }
 
-function playerForecast(perf, meta, ctx) {
+function poissonOutcome(l1, l2, g1, g2) {
+  // Endstand-Wahrscheinlichkeiten ab aktuellem Stand g1:g2 mit l1/l2 erwarteten weiteren Toren
+  const pmf = (l, k) => { let f = Math.exp(-l); for (let i = 1; i <= k; i++) f *= l / i; return f; };
+  let w = 0, d = 0, l = 0;
+  g1 = g1 || 0; g2 = g2 || 0;
+  for (let a = 0; a <= 10; a++) for (let b = 0; b <= 10; b++) {
+    const pr = pmf(l1, a) * pmf(l2, b);
+    const x = g1 + a, y = g2 + b;
+    if (x > y) w += pr; else if (x === y) d += pr; else l += pr;
+  }
+  return { win: w, draw: d, loss: l, cs: g2 > 0 ? 0 : Math.exp(-l2) };
+}
+
+// perf: Spiele des Spielers; meta: {pos, avg, teamId, s11, status}; ctx: {ratings, match, dvp, pens, calib}; P: MODEL
+function playerForecast(perf, meta, ctx, P) {
+  P = P || MODEL;
   const pos = num(meta.pos) || 3;
   const avg = num(meta.avg) || 0;
   const games = perf.filter((g) => g.team === meta.teamId || !meta.teamId);
   const starts = games.filter((g) => g.st === 5 && g.p != null);
   const subs = games.filter((g) => g.st === 3 && g.p != null);
   const benched = games.filter((g) => g.st === 4);
-  // Basis ohne Tore/Vorlagen/Ergebnis-Boni, neuere Spiele stärker
-  let sw = 0, sc = 0, goals = 0, assists = 0, mins = 0;
+  const pensByDay = (ctx.pens && ctx.pens.byDay) || {};
+
+  // Basis pro Einsatz (auf 90 Min. hochgerechnet, so stark wie minW), neuere Spiele stärker
+  let sw = 0, sc = 0, goals = 0, assists = 0, pens = 0, shareW = 0, shareSum = 0;
   starts.forEach((g, i) => {
     const mine = g.team === g.home;
     const gf = mine ? g.hg : g.ag, ga = mine ? g.ag : g.hg;
     const share = Math.min(1, g.min / 90);
-    const bonus = 15 * Math.sign(gf - ga) + (ga === 0 ? CLEAN_PTS[pos] * (pos <= 2 ? 1 : share) : 0);
     const ng = g.k.filter((k) => k === 1).length, na = g.k.filter((k) => k === 3).length;
-    const core = g.p - bonus - ng * GOAL_PTS[pos] - na * ASSIST_PTS[pos];
-    const w = Math.pow(0.85, starts.length - 1 - i);
+    const np = Math.min(ng, pensByDay[g.day] || 0);
+    const core = coreOf(g.p, pos, gf, ga, share, ng, na) / Math.pow(Math.max(0.4, share), P.minW);
+    const w = Math.pow(P.decay, starts.length - 1 - i);
     sw += w; sc += w * core;
-    goals += ng; assists += na; mins += share;
+    goals += ng - np; assists += na; pens += np;
+    const recent = i >= starts.length - 5;
+    if (recent) { shareW += 1; shareSum += share; }
   });
   const n = starts.length;
+  const expShare = shareW ? shareSum / shareW : 0.85;
   const prior = 0.6 * avg;
-  const core = (sc + 2 * prior) / (sw + 2);
-  const gRate = (goals + 6 * GOAL_PRIOR[pos]) / (n + 6);
-  const aRate = (assists + 6 * ASSIST_PRIOR[pos]) / (n + 6);
-  const share = n ? mins / n : 0.85;
+  let core = ((sc + P.coreK * prior) / (sw + P.coreK)) * Math.pow(expShare, P.minW);
+  const gRate = (goals + P.goalK * GOAL_PRIOR[pos]) / (n + P.goalK);
+  const aRate = (assists + P.goalK * ASSIST_PRIOR[pos]) / (n + P.goalK);
+  const pRate = pens / (n + P.penK);
 
   // Gegner & Ergebnis
-  let opp = null, home = null, res = { win: 0.37, draw: 0.26, loss: 0.37, cs: 0.27 }, atk = 1;
+  let opp = null, home = null, res = { win: 0.37, draw: 0.26, loss: 0.37, cs: 0.27 }, atk = 1, lf = 1.5, la = 1.5, dv = 1;
   const m = ctx.match;
   if (m && ctx.ratings) {
     home = String(m.t1) === meta.teamId;
     const R = ctx.ratings;
     const lh = R.muH * R.att(String(m.t1)) * R.def(String(m.t2));
-    const la = R.muA * R.att(String(m.t2)) * R.def(String(m.t1));
-    const o = poissonOutcome(lh, la);
+    const lA = R.muA * R.att(String(m.t2)) * R.def(String(m.t1));
+    const o = ctx._o || (ctx._o = poissonOutcome(lh, lA)); // je Fall nur einmal rechnen
     res = home ? o : { win: o.loss, draw: o.draw, loss: o.win, cs: Math.exp(-lh) };
     opp = home ? m.t2sy : m.t1sy;
-    atk = (home ? lh : la) / (R.mu * R.att(meta.teamId)); // Abwehr des Gegners + Heim/Auswärts
+    lf = home ? lh : lA;
+    la = home ? lA : lh;
+    atk = lf / (R.mu * R.att(meta.teamId)); // Abwehr des Gegners + Heim/Auswärts
+    if (ctx.dvp && P.dvpW) {
+      dv = ctx.dvp(String(home ? m.t2 : m.t1), pos, P.dvpK);
+      core *= Math.pow(dv, P.dvpW);
+    }
   }
-  const goalPts = gRate * atk * GOAL_PTS[pos] + aRate * atk * ASSIST_PTS[pos];
+  const goalPts = (gRate * atk * GOAL_PTS[pos] + aRate * atk * ASSIST_PTS[pos]) * Math.pow(expShare, P.minW);
+  const penPts = pRate * GOAL_PTS[pos];
   const resultPts = 15 * (res.win - res.loss);
-  const cleanPts = CLEAN_PTS[pos] * res.cs * (pos <= 2 ? 1 : share);
-  const eStart = core + goalPts + resultPts + cleanPts + (CALIB[pos] || 0);
+  const cleanPts = CLEAN_PTS[pos] * res.cs * (pos <= 2 ? 1 : expShare);
+  const calib = (ctx.calib || P.calib)[pos] || 0;
+  const raw = core + goalPts + penPts + resultPts + cleanPts;
+  const eStart = raw + calib;
 
   // Joker-Chance und -Punkte
   const pSub = (subs.length + 0.6) / (subs.length + benched.length + 2);
@@ -1097,31 +1184,142 @@ function playerForecast(perf, meta, ctx) {
   else if (status === 4) pStart *= 0.6;
   const out = status === 1 || status === 8;
 
-  const r1 = (x) => Math.round(x * 10) / 10;
+  const r2 = (x) => Math.round(x * 100) / 100;
   return {
     exp: Math.round(out ? 0 : pStart * eStart + (1 - pStart) * pSub * eSub),
-    pStart: r1(pStart * 100) / 100,
-    pSub: out ? 0 : r1(pSub * 100) / 100,
+    pStart: r2(pStart),
+    pSub: out ? 0 : r2(pSub),
     eStart: Math.round(eStart),
+    raw: Math.round(raw),
     eSub: Math.round(eSub),
-    perf: Math.round(core + goalPts), // Leistung über 90 Min. ohne Ergebnis-Boni (für die Restzeit im Spiel)
-    core: Math.round(core),
+    perf: Math.round(core / Math.max(0.4, Math.pow(expShare, P.minW)) + goalPts + penPts + calib), // Leistung über 90 Min. ohne Ergebnis-Boni (Restzeit im Spiel)
+    core: Math.round(core + calib),
     goals: Math.round(goalPts),
+    pen: Math.round(penPts),
     result: Math.round(resultPts),
     clean: Math.round(cleanPts),
     win: Math.round(res.win * 100),
     draw: Math.round(res.draw * 100),
     loss: Math.round(res.loss * 100),
     cs: Math.round(res.cs * 100),
+    lf: r2(lf),
+    la: r2(la),
+    dvp: r2(dv),
+    mins: Math.round(expShare * 90),
     starts: n,
     opp,
     home,
   };
 }
 
-async function forecasts(kb, league, md, day, players) {
-  const ratings = cached('ratings:' + league.cid + ':' + num(md.day), 30 * 60000, async () => teamRatings(md));
-  const R = await ratings;
+// Daten für den Gegner-Faktor: Positionen aller Bundesliga-Spieler + Teamcenter jedes beendeten Spieltags
+function modelData(kb, league, md) {
+  return background('modeldata:' + num(md.day), 6 * 3600 * 1000, async () => {
+    const teams = new Set();
+    for (const g of md.it || []) for (const m of g.it || []) { teams.add(String(m.t1)); teams.add(String(m.t2)); }
+    const posOf = {};
+    await mapLimit([...teams], 3, async (tid) => {
+      const tp = await cached('tp:' + tid, 12 * 3600 * 1000, () => kb.get('/v4/competitions/' + league.cid + '/teams/' + tid + '/teamprofile'));
+      for (const p of tp.it || []) posOf[String(p.i)] = num(p.pos);
+    });
+    const tcDays = {};
+    const jobs = [];
+    for (const g of md.it || []) {
+      const day = num(g.day);
+      if (!(g.it || []).some((m) => Number(m.st) === 2)) continue;
+      tcDays[day] = {};
+      for (const m of g.it || []) if (Number(m.st) === 2) jobs.push([day, String(m.t1)], [day, String(m.t2)]);
+    }
+    await mapLimit(jobs, 3, async ([day, tid]) => {
+      try {
+        const tc = await cached('tc:' + tid + ':' + day, 7 * 24 * 3600 * 1000, () =>
+          kb.get('/v4/competitions/' + league.cid + '/teams/' + tid + '/teamcenter', { dayNumber: day }),
+        );
+        tcDays[day][tid] = (tc.it || []).map((x) => ({ i: String(x.i), p: x.p == null ? null : Number(x.p), mdst: num(x.mdst), k: x.k || [] }));
+      } catch (e) {
+        /* einzelne Lücke ist egal */
+      }
+    });
+    return { dvp: buildDvp(md, tcDays, posOf) };
+  }, 0);
+}
+
+// Elfmeter-Tore eines Spielers: an Tagen mit Tor die Ereignisse prüfen (vergangene Tage ändern sich nicht)
+function penaltyDays(kb, league, id, perf) {
+  const byDay = {};
+  let complete = true;
+  let started = 0;
+  for (const g of perf) {
+    if (!g.k.includes(1)) continue;
+    const key = 'pen:' + id + ':' + g.day;
+    const hit = memo.get(key);
+    if (hit && hit.val != null) {
+      if (hit.val) byDay[g.day] = hit.val;
+      continue;
+    }
+    complete = false;
+    if (started++ >= 4) continue; // nicht zu viele auf einmal, der Rest kommt beim nächsten Aufruf
+    cached(key, 30 * 24 * 3600 * 1000, async () => {
+      const pc = await kb.get('/v4/competitions/' + league.cid + '/playercenter/' + id, { dayNumber: g.day, leagueId: league.id });
+      const ev = pc.events || [];
+      const cancelled = new Set(ev.filter((e) => e.cei != null).map((e) => String(e.cei)));
+      return ev.filter((e) => e.cei == null && !cancelled.has(String(e.ei)) && PEN_EVENTS.has(Number(e.eti))).length;
+    }).catch(() => {});
+  }
+  return { byDay, complete };
+}
+
+// Mitgeschriebene Prognosen → Ausgleich je Position
+async function calibration(kb, league, env) {
+  const v = await background('calib', 6 * 3600 * 1000, async () => {
+    const log = (env.STORE && (await env.STORE.get('fclog'))) || {};
+    const acc = { 1: [0, 0], 2: [0, 0], 3: [0, 0], 4: [0, 0] };
+    for (const day of Object.keys(log)) {
+      for (const [id, x] of Object.entries(log[day])) {
+        let perf;
+        try {
+          perf = await perfOf(kb, league, id);
+        } catch (e) {
+          continue;
+        }
+        const g = perf.find((y) => y.day === Number(day));
+        if (!g || g.st !== 5 || g.p == null || !acc[x.pos]) continue; // nur Startelf-Einsätze vergleichen
+        acc[x.pos][0] += g.p - x.raw;
+        acc[x.pos][1]++;
+      }
+    }
+    const out = {};
+    for (const pos of [1, 2, 3, 4]) {
+      const [sum, n] = acc[pos];
+      out[pos] = Math.round((MODEL.calib[pos] * 30 + sum) / (30 + n)); // je mehr Daten, desto mehr zählen sie
+    }
+    return { calib: out, n: Object.values(acc).reduce((s, x) => s + x[1], 0) };
+  }, 0);
+  return v;
+}
+
+const fcLog = { pending: {}, savedAt: 0 };
+async function logForecasts(env, day, entries) {
+  if (!env.STORE) return;
+  Object.assign((fcLog.pending[day] = fcLog.pending[day] || {}), entries);
+  if (Date.now() - fcLog.savedAt < 5 * 60000) return;
+  fcLog.savedAt = Date.now();
+  try {
+    const log = (await env.STORE.get('fclog')) || {};
+    for (const d in fcLog.pending) log[d] = Object.assign(log[d] || {}, fcLog.pending[d]);
+    const days = Object.keys(log).map(Number).sort((a, b) => b - a);
+    for (const d of days.slice(12)) delete log[d]; // die letzten 12 Spieltage reichen
+    await env.STORE.put('fclog', log);
+    fcLog.pending = {};
+  } catch (e) {
+    console.error('[prognose] log: ' + e.message);
+  }
+}
+
+async function forecasts(kb, league, md, day, players, env) {
+  const R = await cached('ratings:' + league.cid + ':' + num(md.day), 30 * 60000, async () => teamRatings(md));
+  const data = await modelData(kb, league, md);
+  const cal = env ? await calibration(kb, league, env) : null;
   const group = (md.it || []).find((g) => num(g.day) === day) || { it: [] };
   const byTeam = {};
   for (const m of group.it || []) { byTeam[String(m.t1)] = m; byTeam[String(m.t2)] = m; }
@@ -1129,18 +1327,33 @@ async function forecasts(kb, league, md, day, players) {
   const missing = ids.filter((id) => !isFresh('perf:' + id));
   if (missing.length) mapLimit(missing, 3, (id) => perfOf(kb, league, id).catch(() => null)).catch(() => {});
   const out = {};
+  const toLog = {};
   for (const id of ids) {
     const hit = memo.get('perf:' + id);
     if (!hit || !Array.isArray(hit.val)) continue; // noch nicht geladen → Seite rechnet vorerst grob
     const meta = players[id];
     try {
-      out[id] = playerForecast(hit.val, meta, { ratings: R, match: byTeam[meta.teamId] });
+      const match = byTeam[meta.teamId];
+      const f = playerForecast(hit.val, meta, {
+        ratings: R,
+        match,
+        dvp: data && data.dvp,
+        pens: penaltyDays(kb, league, id, hit.val),
+        calib: cal && cal.calib,
+      });
+      out[id] = f;
+      // vor Anpfiff mitschreiben (letzter Stand vor dem Spiel zählt)
+      if (match && Number(match.st) === 0 && Date.parse(match.dt || '') > Date.now()) toLog[id] = { pos: num(meta.pos), raw: f.raw, e: f.eStart };
     } catch (e) {
       console.error('[prognose] ' + id + ': ' + e.message);
     }
   }
+  if (env && Object.keys(toLog).length) logForecasts(env, day, toLog);
   return out;
 }
+
+// Für Werkzeuge (tools/backtest.mjs)
+export { MODEL, parsePerf, teamRatings, buildDvp, playerForecast, PEN_EVENTS };
 
 // ---------------------------------------------------------------- LigaInsider: Startelf-Prognose + News
 //
@@ -1971,7 +2184,7 @@ body.egg-open{overflow:hidden}
     <p class="newsnote">Meldungen von LigaInsider zu Spielern aus euren Kadern. Ein Tipp öffnet den Artikel auf ligainsider.de.</p>
   </div>
   <p class="note" id="note" hidden></p>
-  <footer>Live-Punkte über die inoffizielle Kickbase-API. Tippe auf einen Manager für seine Elf, auf einen Spieler für alle Punkte-Ereignisse. Startelf-Prognose: LigaInsider, „fest“ erst wenn Kickbase die offizielle Aufstellung hat. Punkte-Prognose: selbst gerechnet. Vor dem Spiel aus Basisleistung ohne Tore, Tor-/Vorlagenquote, Gegner, Heim/Auswärts, Ergebnis- und Zu-Null-Wahrscheinlichkeit, Startelf-Chance und Verletzung; im Spiel bisherige Punkte + Schnitt für die Restzeit + Sieg/Niederlage (±15) und Zu-Null-Bonus, falls es beim aktuellen Stand bleibt.</footer>
+  <footer>Live-Punkte über die inoffizielle Kickbase-API. Tippe auf einen Manager für seine Elf, auf einen Spieler für alle Punkte-Ereignisse. Startelf-Prognose: LigaInsider, „fest“ erst wenn Kickbase die offizielle Aufstellung hat. Punkte-Prognose: selbst gerechnet. Vor dem Spiel aus Basisleistung ohne Tore, erwarteten Spielminuten, Gegner pro Position, Tor-/Vorlagenquote, Elfmetern, Heim/Auswärts, Ergebnis- und Zu-Null-Wahrscheinlichkeit, Startelf-Chance und Verletzung; im Spiel bisherige Punkte + Leistung für seine Restzeit + Sieg/Niederlage (±15) und Zu Null, gerechnet ab dem aktuellen Spielstand.</footer>
   <div class="egg" id="egg" hidden role="dialog" aria-modal="true" aria-labelledby="egg-title">
     <div class="egg-sheet">
       <div class="egg-top"><h2 id="egg-title">Akte</h2><button type="button" id="egg-close" aria-label="Schließen">×</button></div>
@@ -2065,27 +2278,45 @@ body.egg-open{overflow:hidden}
       return { total: avg * chance(p), parts: null };
     }
     if (!p.loaded) return { total: (p.fc ? p.fc.eStart : avg) * chance(p), parts: null };
-    if (p.fc) avg = p.fc.perf; // Leistung ohne Ergebnis-Boni für die Restzeit
+    if (p.fc) avg = p.fc.perf; // Leistung über 90 Min. ohne Ergebnis-Boni
     var keys = p.keys || [];
     var kin = keys.filter(function (k) { return k.kind === 'in'; })[0];
     var kout = keys.filter(function (k) { return k.kind === 'out' || k.kind === 'red' || k.kind === 'yellowred'; })[0];
     var mn = parseInt(liveMin(p.minute, p.kickoff), 10);
     if (isNaN(mn)) mn = 45;
     var played = p.role !== 'bench' || !!kin;
-    var rest = 0;
-    if (!kout) rest = Math.max(0, 90 - mn) / 90 * (played ? 1 : 0.15);
-    var parts = { now: p.points, rest: avg * rest, result: 0, clean: 0, score: null };
+    var left = Math.max(0, 90 - mn) / 90; // Restzeit des Spiels
+    // Restzeit des Spielers: wer meist nach ~70 Min. raus muss, spielt wohl nicht bis zum Ende
+    var usual = p.fc && p.fc.mins ? p.fc.mins : 90;
+    var mine = kout ? 0 : !played ? left * 0.15 : Math.max(Math.max(0, usual - mn), (90 - mn) * 0.3) / 90;
+    mine = Math.min(mine, left);
+    var parts = { now: p.points, rest: avg * mine, result: 0, clean: 0, score: null, live: !!p.fc };
     if (played && p.gf != null && p.ga != null) {
       parts.score = p.gf + ':' + p.ga;
-      parts.result = p.gf > p.ga ? 15 : p.gf < p.ga ? -15 : 0;
-      if (p.ga === 0 && CLEAN[p.pos]) {
-        var from = kin && kin.min != null ? kin.min : 0;
-        var to = kout && kout.min != null ? kout.min : 90;
-        var share = p.pos === 'TW' || p.pos === 'ABW' ? 1 : Math.max(0, Math.min(1, (to - from) / 90));
-        parts.clean = Math.round(CLEAN[p.pos] * share);
+      var from = kin && kin.min != null ? kin.min : 0;
+      var to = kout && kout.min != null ? kout.min : Math.max(mn, Math.min(90, usual));
+      var share = p.pos === 'TW' || p.pos === 'ABW' ? 1 : Math.max(0, Math.min(1, (to - from) / 90));
+      if (p.fc && p.fc.lf != null) {
+        // Endstand aus aktuellem Stand + erwarteten Toren in der Restzeit (Poisson)
+        var o = outcome(p.fc.lf * left, p.fc.la * left, p.gf, p.ga);
+        parts.pw = o.win; parts.pd = o.draw; parts.pl = o.loss; parts.pcs = o.cs;
+        parts.result = 15 * (o.win - o.loss);
+        parts.clean = CLEAN[p.pos] ? CLEAN[p.pos] * share * o.cs : 0;
+      } else {
+        parts.result = p.gf > p.ga ? 15 : p.gf < p.ga ? -15 : 0;
+        if (p.ga === 0 && CLEAN[p.pos]) parts.clean = Math.round(CLEAN[p.pos] * share);
       }
     }
     return { total: parts.now + parts.rest + parts.result + parts.clean, parts: parts };
+  }
+  function outcome(l1, l2, g1, g2) {
+    var pmf = function (l, k) { var f = Math.exp(-l); for (var i = 1; i <= k; i++) f *= l / i; return f; };
+    var w = 0, d = 0, l = 0;
+    for (var a = 0; a <= 8; a++) for (var b = 0; b <= 8; b++) {
+      var pr = pmf(l1, a) * pmf(l2, b), x = g1 + a, y = g2 + b;
+      if (x > y) w += pr; else if (x === y) d += pr; else l += pr;
+    }
+    return { win: w, draw: d, loss: l, cs: g2 > 0 ? 0 : Math.exp(-l2) };
   }
   function expected(p) {
     var f = forecast(p);
@@ -2396,7 +2627,9 @@ body.egg-open{overflow:hidden}
       if (f) {
         var pct = function (x) { return Math.round(x * 100) + ' %'; };
         info.push('Startelf ' + pct(p.role === 'start' ? 1 : p.role ? 0 : f.pStart) + (f.opp ? ' · gegen ' + esc(f.opp) + (f.home ? ' (H)' : ' (A)') : ''));
-        info.push('Wenn er startet ≈ ' + pts(f.eStart) + ': Basis ' + pts(f.core) + ' · Tore/Vorlagen ' + delta(f.goals) +
+        info.push('Wenn er startet ≈ ' + pts(f.eStart) + ': Basis ' + pts(f.core) + (f.mins && f.mins < 85 ? ' (meist ' + f.mins + ' Min.)' : '') +
+          (f.dvp && Math.abs(f.dvp - 1) >= 0.05 ? ' · Gegner ' + (f.dvp > 1 ? 'lässt viel zu' : 'lässt wenig zu') : '') +
+          ' · Tore/Vorlagen ' + delta(f.goals) + (f.pen ? ' · Elfmeter ' + delta(f.pen) : '') +
           ' · Ergebnis ' + delta(f.result) + ' (S ' + f.win + ' / U ' + f.draw + ' / N ' + f.loss + ' %)' +
           (f.clean ? ' · zu Null ' + delta(f.clean) + ' (' + f.cs + ' %)' : ''));
       }
@@ -2404,8 +2637,13 @@ body.egg-open{overflow:hidden}
       if (xp) {
         var bits = ['bisher ' + pts(xp.now)];
         if (Math.round(xp.rest)) bits.push('Restzeit ' + delta(Math.round(xp.rest)));
-        if (xp.score) bits.push((xp.result > 0 ? 'Sieg ' : xp.result < 0 ? 'Niederlage ' : 'Remis ') + delta(xp.result) + ' (beim ' + xp.score + ')');
-        if (xp.clean) bits.push('zu Null ' + delta(xp.clean));
+        if (xp.score && xp.pw != null) {
+          bits.push('Ergebnis ' + delta(Math.round(xp.result)) + ' (beim ' + xp.score + ': S ' + Math.round(xp.pw * 100) + ' / U ' + Math.round(xp.pd * 100) + ' / N ' + Math.round(xp.pl * 100) + ' %)');
+          if (xp.clean >= 0.5) bits.push('zu Null ' + delta(Math.round(xp.clean)) + ' (' + Math.round(xp.pcs * 100) + ' %)');
+        } else if (xp.score) {
+          bits.push((xp.result > 0 ? 'Sieg ' : xp.result < 0 ? 'Niederlage ' : 'Remis ') + delta(xp.result) + ' (beim ' + xp.score + ')');
+          if (xp.clean) bits.push('zu Null ' + delta(xp.clean));
+        }
         info.push(bits.join(' · '));
       }
       if (FIT[p.status] && p.state === 'upcoming') info.push('<b>' + FIT[p.status] + '</b>');
