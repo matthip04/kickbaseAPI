@@ -1000,13 +1000,13 @@ const MODEL = {
   // eingestellt per Rückrechnung Spieltag 5–14 (1.926 Startelf-Einsätze, tools/backtest.mjs)
   decay: 0.85, // Gewicht pro älterem Spiel
   coreK: 2, // so viele "Spiele" Richtung 60 % des Schnitts ziehen
-  goalK: 10, // so viele "Spiele" Richtung Positions-Torquote ziehen
+  goalK: 16, // so viele "Spiele" Richtung Positions-Torquote ziehen
   dvpW: 0.5, // wie stark der Gegner-pro-Position-Faktor wirkt (0 = gar nicht)
   dvpK: 4, // Gegner-Faktor: so viele Spiele Richtung Ligaschnitt ziehen
   minW: 0, // Spielminuten vor dem Spiel: brachte in der Rückrechnung nichts, wirkt nur live für die Restzeit
   penK: 2, // Elfmeterquote: so viele Spiele Richtung 0 ziehen
-  cardK: 8, // Kartenquote: so viele Spiele Richtung Positions-Normalwert ziehen (0 = Karten nicht getrennt rechnen)
-  calib: { 1: 6, 2: 7, 3: 10, 4: 3 }, // Ausgleich je Position (mittlere Abweichung in der Rückrechnung)
+  cardK: 16, // Kartenquote: so viele Spiele Richtung Positions-Normalwert ziehen (0 = Karten nicht getrennt rechnen)
+  calib: { 1: 6, 2: 9, 3: 11, 4: 4 }, // Ausgleich je Position (mittlere Abweichung in der Rückrechnung)
 };
 
 function perfOf(kb, league, id) {
