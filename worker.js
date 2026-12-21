@@ -978,6 +978,8 @@ const ASSIST_PTS = { 1: 55, 2: 55, 3: 45, 4: 45 }; // Vorlage + "Absichtliche Vo
 const CLEAN_PTS = { 1: 50, 2: 30, 3: 20, 4: 10 };
 const GOAL_PRIOR = { 1: 0, 2: 0.05, 3: 0.13, 4: 0.32 };
 const ASSIST_PRIOR = { 1: 0.01, 2: 0.07, 3: 0.12, 4: 0.12 };
+// Feinabgleich aus Rückrechnung Spieltag 12–14 (582 Startelf-Einsätze): so viel lag die Prognose im Schnitt zu niedrig
+const CALIB = { 1: -6, 2: 7, 3: 10, 4: 6 };
 const START_CHANCE = { sicher: 0.92, wackelt: 0.6, alternative: 0.25, raus: 0.06 };
 
 function perfOf(kb, league, id) {
@@ -1076,7 +1078,7 @@ function playerForecast(perf, meta, ctx) {
   const goalPts = gRate * atk * GOAL_PTS[pos] + aRate * atk * ASSIST_PTS[pos];
   const resultPts = 15 * (res.win - res.loss);
   const cleanPts = CLEAN_PTS[pos] * res.cs * (pos <= 2 ? 1 : share);
-  const eStart = core + goalPts + resultPts + cleanPts;
+  const eStart = core + goalPts + resultPts + cleanPts + (CALIB[pos] || 0);
 
   // Joker-Chance und -Punkte
   const pSub = (subs.length + 0.6) / (subs.length + benched.length + 2);
