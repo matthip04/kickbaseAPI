@@ -987,14 +987,15 @@ const ASSIST_PRIOR = { 1: 0.01, 2: 0.07, 3: 0.12, 4: 0.12 };
 const START_CHANCE = { sicher: 0.92, wackelt: 0.6, alternative: 0.25, raus: 0.06 };
 const PEN_EVENTS = new Set([87, 3351, 4045]); // "Elfmeter verwandelt"
 const MODEL = {
+  // eingestellt per Rückrechnung Spieltag 5–14 (1.926 Startelf-Einsätze, tools/backtest.mjs)
   decay: 0.85, // Gewicht pro älterem Spiel
   coreK: 2, // so viele "Spiele" Richtung 60 % des Schnitts ziehen
-  goalK: 6, // so viele "Spiele" Richtung Positions-Torquote ziehen
+  goalK: 10, // so viele "Spiele" Richtung Positions-Torquote ziehen
   dvpW: 0.5, // wie stark der Gegner-pro-Position-Faktor wirkt (0 = gar nicht)
   dvpK: 4, // Gegner-Faktor: so viele Spiele Richtung Ligaschnitt ziehen
-  minW: 0.5, // wie stark erwartete Spielminuten wirken (0 = gar nicht, 1 = voll pro 90 Min.)
-  penK: 4, // Elfmeterquote: so viele Spiele Richtung 0 ziehen
-  calib: { 1: -6, 2: 7, 3: 10, 4: 6 }, // Ausgleich je Position (Rückrechnung)
+  minW: 0, // Spielminuten vor dem Spiel: brachte in der Rückrechnung nichts, wirkt nur live für die Restzeit
+  penK: 2, // Elfmeterquote: so viele Spiele Richtung 0 ziehen
+  calib: { 1: 6, 2: 7, 3: 10, 4: 3 }, // Ausgleich je Position (mittlere Abweichung in der Rückrechnung)
 };
 
 function perfOf(kb, league, id) {
