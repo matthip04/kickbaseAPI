@@ -645,52 +645,136 @@ function transfersOf(kb, league, uid) {
   });
 }
 
-// ---------------------------------------------------------------- Transfers heute (deutsche Zeit)
-function berlinDay(t) {
-  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Berlin', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(t));
+// ---------------------------------------------------------------- Marktwert-Tag: 22 bis 22 Uhr deutscher Zeit
+//
+// Kickbase ändert die Marktwerte abends um 22 Uhr. Der Verlaufseintrag dt = D gilt ab 22 Uhr von Tag D.
+
+const BERLIN = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'Europe/Berlin', hourCycle: 'h23',
+  year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric',
+});
+function berlinOffset(t) {
+  const p = {};
+  for (const x of BERLIN.formatToParts(new Date(t))) p[x.type] = Number(x.value);
+  return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second) - Math.floor(t / 1000) * 1000;
+}
+function mvDay(t) {
+  return Math.floor((t + berlinOffset(t) - 22 * 3600000) / 86400000);
+}
+function mvDayStart(day) {
+  const local = day * 86400000 + 22 * 3600000;
+  return local - berlinOffset(local - berlinOffset(local));
+}
+// Marktwertverlauf: gültig bis zum nächsten Update um 22 Uhr; fehlt das letzte Update noch, bald nochmal fragen
+function mvTtl(hist) {
+  const day = mvDay(Date.now());
+  const last = hist.length ? hist[hist.length - 1][0] : 0;
+  if (last < day && last >= day - 2) return 5 * 60000;
+  return Math.max(60000, Math.min(12 * 3600000, mvDayStart(day + 1) - Date.now()));
 }
 
-async function tradesToday(kb, env) {
+// Tagesbilanz je Manager seit dem letzten Update um 22 Uhr. Startwert ist immer der Marktwert VOR diesem Update.
+//   Trading   = Spieler, die in dem Zeitraum gekauft oder verkauft wurden:
+//               Verkauf = Verkaufspreis − Startwert (bzw. Kaufpreis), Kauf = Marktwert jetzt − Kaufpreis
+//   Marktwert = Änderung aller Spieler, die durchgehend im Kader sind (davon Elf = aufgestellte Spieler)
+async function dailyBalance(kb, env, fresh) {
   const league = await getLeague(kb, env);
   const md = await matchdays(kb, league);
   const rk = await cached('rk:' + league.id + ':' + num(md.day), 20000, () =>
     kb.get('/v4/leagues/' + league.id + '/ranking', { dayNumber: num(md.day) }),
   );
-  const today = berlinDay(Date.now());
+  const day = mvDay(Date.now());
+  const from = mvDayStart(day);
+  let gaps = 0, updated = 0, seen = 0;
   const managers = await mapLimit(rk.us || [], 3, async (u) => {
     const uid = String(u.i);
-    // Neueste zuerst: nur so viele Seiten holen, bis ein Transfer von gestern auftaucht
-    const list = await cached('txd:' + league.id + ':' + uid + ':' + today, 60000, async () => {
-      const out = [];
-      for (let start = 0, page = 0; page < 8; page++) {
-        const t = await kb.get('/v4/leagues/' + league.id + '/managers/' + uid + '/transfer', { start });
-        const it = t.it || [];
-        if (!it.length) break;
-        let older = false;
-        for (const x of it) {
-          const ts = Date.parse(x.dt || '');
-          if (!ts) continue;
-          if (berlinDay(ts) !== today) { older = true; continue; }
-          out.push({ date: x.dt, player: String(x.pn || '').trim(), kind: Number(x.tty) === 2 ? 'sell' : 'buy', price: Number(x.trp) || 0, other: x.othnm ? String(x.othnm) : null });
+    const txKey = 'txd:' + league.id + ':' + uid + ':' + day;
+    const sqKey = 'sq:' + league.id + ':' + uid;
+    if (fresh) {
+      dropIfOlder(txKey, 5000);
+      dropIfOlder(sqKey, 5000);
+    }
+    const [sq, raw] = await Promise.all([
+      cached(sqKey, 5 * 60000, () => kb.get('/v4/leagues/' + league.id + '/managers/' + uid + '/squad')),
+      // Neueste zuerst: nur so viele Seiten holen, bis ein Transfer von vor 22 Uhr auftaucht
+      cached(txKey, 60000, async () => {
+        const out = [];
+        for (let start = 0, page = 0; page < 8; page++) {
+          const t = await kb.get('/v4/leagues/' + league.id + '/managers/' + uid + '/transfer', { start });
+          const it = t.it || [];
+          if (!it.length) break;
+          let older = false;
+          for (const x of it) {
+            const ts = Date.parse(x.dt || '');
+            if (!ts) continue;
+            if (ts < from) { older = true; continue; }
+            out.push({ date: x.dt, pid: String(x.pi), player: String(x.pn || '').trim(), kind: Number(x.tty) === 2 ? 'sell' : 'buy', price: Number(x.trp) || 0, other: x.othnm ? String(x.othnm) : null });
+          }
+          if (older) break;
+          start += it.length;
         }
-        if (older) break;
-        start += it.length;
+        return out.sort((a, b) => String(a.date).localeCompare(String(b.date)));
+      }),
+    ]);
+    const list = raw.map((x) => ({ ...x, gain: null }));
+    const squad = new Map((sq.it || []).map((p) => [String(p.pi), p]));
+    let trading = 0, market = 0, eleven = 0;
+    await mapLimit([...new Set([...squad.keys(), ...list.map((x) => x.pid)])], 4, async (pid) => {
+      const mine = list.filter((x) => x.pid === pid);
+      let hist;
+      try {
+        hist = await mvHistory(kb, league, pid);
+      } catch (e) {
+        gaps++;
+        return;
       }
-      return out.sort((a, b) => String(b.date).localeCompare(String(a.date)));
+      seen++;
+      if (hist.length && hist[hist.length - 1][0] >= day) updated++;
+      const before = mvAt(hist, day - 1), now = mvAt(hist, day);
+      if (!mine.length) {
+        const p = squad.get(pid);
+        market += now - before;
+        if (p && p.lo != null) eleven += now - before;
+        return;
+      }
+      let cur = mine[0].kind === 'sell' ? before : null; // schon vor 22 Uhr im Kader?
+      let bought = null;
+      for (const x of mine) {
+        if (x.kind === 'buy') {
+          cur = x.price;
+          bought = x;
+        } else {
+          x.gain = x.price - (cur == null ? x.price : cur);
+          trading += x.gain;
+          cur = null;
+          bought = null;
+        }
+      }
+      if (bought) {
+        bought.gain = now - bought.price;
+        trading += bought.gain;
+      }
     });
-    const buys = list.filter((x) => x.kind === 'buy'), sells = list.filter((x) => x.kind === 'sell');
     return {
       id: uid,
       name: String(u.n || '').trim(),
       count: list.length,
-      buys: buys.length,
-      sells: sells.length,
-      balance: sells.reduce((s, x) => s + x.price, 0) - buys.reduce((s, x) => s + x.price, 0),
-      list,
+      trading,
+      market,
+      eleven,
+      total: trading + market,
+      list: list.reverse().map(({ pid, ...x }) => x),
     };
   });
-  managers.sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
-  return { date: today, managers, updatedAt: new Date().toISOString() };
+  managers.sort((a, b) => b.total - a.total || a.name.localeCompare(b.name));
+  return {
+    from: new Date(from).toISOString(),
+    to: new Date(mvDayStart(day + 1)).toISOString(),
+    marketUpdated: updated * 2 > seen, // kurz nach 22 Uhr sind die neuen Marktwerte evtl. noch nicht da
+    complete: gaps === 0,
+    managers,
+    updatedAt: new Date().toISOString(),
+  };
 }
 
 // Pro abgeschlossenem Spieltag: bester Aufstellungsspieler + Tore je Manager, stärkster Spieler der Bundesliga
@@ -766,7 +850,6 @@ async function teamValueAchievements(kb, league, txs, squadIds, E, cal, ach) {
   await mapLimit([...pids], 6, async (pid) => {
     hist[pid] = await mvHistoryLong(kb, league, pid).catch(() => null);
   });
-  const dayOf = (t) => Math.floor((t - 21 * 3600000) / 86400000); // Marktwert-Update gegen 22 Uhr
   const calT = cal ? Date.parse(cal.at) : null;
   const timed = E.filter((e) => e.t != null).sort((a, b) => a.t - b.t);
   const tiers = ACH.teamValue.slice();
@@ -783,7 +866,7 @@ async function teamValueAchievements(kb, league, txs, squadIds, E, cal, ach) {
       for (const e of timed) if (e.t <= t) konto += e.amount;
     }
     if (konto < 0) continue;
-    const day = dayOf(t);
+    const day = mvDay(t);
     let tv = 0;
     for (const pid of pids) {
       if (!hist[pid] || !owned(txs, squadIds, pid, t + 1)) continue;
@@ -798,7 +881,7 @@ async function teamValueAchievements(kb, league, txs, squadIds, E, cal, ach) {
 }
 
 function mvHistoryLong(kb, league, pid) {
-  return cached('mvh365:' + pid, 12 * 3600 * 1000, async () => {
+  return cached('mvh365:' + pid, mvTtl, async () => {
     const r = await kb.get('/v4/competitions/' + league.cid + '/players/' + encodeURIComponent(pid) + '/marketvalue/365');
     return (r.it || []).map((x) => [Number(x.dt), Number(x.mv) || 0]).sort((a, b) => a[0] - b[0]);
   });
@@ -1816,7 +1899,7 @@ async function news(kb, env) {
 const DAY_MS = 86400000;
 
 function mvHistory(kb, league, pid) {
-  return cached('mvh:' + pid, 3 * 3600 * 1000, async () => {
+  return cached('mvh:' + pid, mvTtl, async () => {
     const r = await kb.get('/v4/competitions/' + league.cid + '/players/' + encodeURIComponent(pid) + '/marketvalue/92');
     return (r.it || []).map((x) => [Number(x.dt), Number(x.mv) || 0]).sort((a, b) => a[0] - b[0]);
   });
@@ -1857,8 +1940,7 @@ function values(kb, env) {
     );
     const t0 = win.from, t1 = win.to;
     // Kickbase-Eintrag mit dt = D gilt ab dem Update am Abend von Tag D (~22 Uhr dt. Zeit, 21 Uhr UTC)
-    const dayOf = (t) => Math.floor((t - 21 * 3600000) / DAY_MS);
-    const d0 = dayOf(t0), d1 = dayOf(t1);
+    const d0 = mvDay(t0), d1 = mvDay(t1);
     let gaps = 0;
     const rows = await mapLimit(rk.us || [], 2, async (u) => {
       const uid = String(u.i);
@@ -2031,7 +2113,7 @@ export default {
         case '/api/playernews':
           return json(await playerNews(kb, env, url));
         case '/api/trades':
-          return json(await tradesToday(kb, env));
+          return json(await dailyBalance(kb, env, url.searchParams.get('fresh') === '1'));
         case '/api/values': {
           const v = await values(kb, env);
           return json(v || { managers: [], ready: false });
@@ -2203,6 +2285,7 @@ body::before{content:"";position:fixed;inset:0 0 auto;height:env(safe-area-inset
 .news .nm .mg{padding:0 7px;border-radius:999px;background:var(--chip);color:var(--ink);font-size:12px;font-weight:700}
 .newsnote{font-size:12px;color:var(--muted);margin:10px 0 0}
 .values{margin-top:26px}
+#trange,#vrange{margin:0 0 8px}
 .values h2{margin:0 0 8px;font-size:19px;font-weight:800;font-stretch:78%}
 .vwrap{overflow-x:auto;border:1px solid var(--line);border-radius:12px;background:var(--surface)}
 .vt{width:100%;border-collapse:collapse;font-size:13px}
@@ -2215,7 +2298,6 @@ body::before{content:"";position:fixed;inset:0 0 auto;height:env(safe-area-inset
 .vt td.big{font-size:15px;font-weight:800}
 .vt .vempty{text-align:left;color:var(--muted)}
 .vt small{display:block;font-size:11px;font-weight:400;color:var(--muted)}
-.tt td.n{font-family:"Doto",ui-monospace,monospace;font-size:18px;font-weight:800}
 .tt tr.trow{cursor:pointer}
 .tt tr.trow.has .tn::after{content:" ▸";color:var(--muted);font-size:11px}
 .tt tr.trow.has.open .tn::after{content:" ▾"}
@@ -2224,7 +2306,11 @@ body::before{content:"";position:fixed;inset:0 0 auto;height:env(safe-area-inset
 .tt .tl li{display:grid;grid-template-columns:44px 1fr auto;gap:8px;align-items:baseline}
 .tt .tl .tm{color:var(--muted);font-variant-numeric:tabular-nums}
 .tt .tl b{font-weight:700}
-.meta .trd{color:var(--ink);font-weight:600}
+.meta .trd{font-weight:600}
+.meta .trd.plus,.tt .tl .plus{color:var(--plus)}
+.meta .trd.minus,.tt .tl .minus{color:var(--minus)}
+.tt .tl small{display:block}
+.tt .tl .g{font-weight:700;white-space:nowrap}
 
 .ticker li{display:grid;grid-template-columns:38px 30px 1fr auto;align-items:center;gap:8px;padding:12px 0;border-bottom:1px solid var(--line)}
 .ticker li.empty{display:block;color:var(--muted);border:0}
@@ -2326,9 +2412,10 @@ body.egg-open{overflow:hidden}
   <div id="tablebox" role="tabpanel" aria-labelledby="tab-table">
     <ol class="managers" id="table"></ol>
     <section class="values" id="trades" aria-labelledby="trades-h">
-      <h2 id="trades-h">Transfers heute</h2>
-      <div class="vwrap"><table class="vt tt"><thead><tr><th>Manager</th><th>Käufe</th><th>Verkäufe</th><th>Saldo</th></tr></thead><tbody id="tbody"><tr><td colspan="4" class="vempty">Lädt …</td></tr></tbody></table></div>
-      <p class="newsnote">Zählt ab 0 Uhr. Tippe auf einen Manager für seine Transfers von heute. Saldo = Verkäufe − Käufe in Mio. €.</p>
+      <h2 id="trades-h">Tagesbilanz</h2>
+      <p class="newsnote" id="trange"></p>
+      <div class="vwrap"><table class="vt tt"><thead><tr><th>Manager</th><th>Trading</th><th>Marktwert</th><th>Gesamt</th></tr></thead><tbody id="tbody"><tr><td colspan="4" class="vempty">Lädt …</td></tr></tbody></table></div>
+      <p class="newsnote">Trading: Gewinn oder Verlust mit Spielern, die seit 22 Uhr gekauft oder verkauft wurden. Marktwert: Änderung der übrigen Spieler im Kader, darunter der Anteil der aufgestellten Elf. Beträge in Mio. €. Tippe auf einen Manager für seine Transfers.</p>
     </section>
     <section class="values" id="values" aria-labelledby="values-h">
       <h2 id="values-h">Marktwerte, Spieltag zu Spieltag</h2>
@@ -2726,7 +2813,7 @@ body.egg-open{overflow:hidden}
           (r.season != null ? '<span>Gesamt ' + pts(r.season) + ', Platz ' + r.seasonRank + trend(r) + '</span>' : '') +
           (r.open && current ? '<span class="prog" title="Grobe Schätzung aus Saisonschnitt und Startelf-Chance">Prognose ≈ ' + pts(r.prog) + ' · Kaderschnitt ' + pts(r.avgSum) + '</span>' : '') +
           (r.benchPlayed ? '<span class="benchsum">Bank ' + delta(r.benchPoints) + '</span>' : '') +
-          (tradesOf(r.id) && tradesOf(r.id).count ? '<span class="trd">' + tradesOf(r.id).count + (tradesOf(r.id).count === 1 ? ' Transfer' : ' Transfers') + ' heute</span>' : '') +
+          (current && tradesOf(r.id) ? '<span class="trd ' + signCls(tradesOf(r.id).total) + '">Seit 22 Uhr ' + mio(tradesOf(r.id).total, true) + ' Mio. €</span>' : '') +
           (r.missing ? '<span>' + r.missing + ' laden noch</span>' : '')
         : '<span>Aufstellung nicht sichtbar</span>';
       var head = '<button type="button" class="mrow" data-m="' + esc(r.id) + '" aria-expanded="' + open + '">' +
@@ -2860,13 +2947,14 @@ body.egg-open{overflow:hidden}
       .sort(function (a, b) { return (Math.abs(b.p) - Math.abs(a.p)) || (b.n - a.n); });
   }
 
-  // ---------------------------------------------------------- Transfers heute
+  // ---------------------------------------------------------- Tagesbilanz (22 bis 22 Uhr)
 
+  function signCls(n) { return n > 0 ? 'plus' : n < 0 ? 'minus' : ''; }
   function loadTrades(force) {
     if (S.tradesBusy || (!force && S.trades && Date.now() - S.tradesAt < 60000)) return;
     S.tradesBusy = true;
-    api('/api/trades').then(function (r) { S.trades = r; S.tradesAt = Date.now(); },
-      function () { S.tradesAt = Date.now() - 30000; })
+    api('/api/trades', { fresh: force ? 1 : null }).then(function (r) { S.trades = r; S.tradesAt = Date.now(); },
+      function () { S.tradesAt = Date.now() - 30000; S.tradesErr = !S.trades; })
       .then(function () { S.tradesBusy = false; renderTrades(); if (S.ov) render(false); });
   }
   function tradesOf(id) {
@@ -2876,17 +2964,23 @@ body.egg-open{overflow:hidden}
   }
   function renderTrades() {
     var t = S.trades, b = $('tbody');
-    if (!t) { b.innerHTML = '<tr><td colspan="4" class="vempty">Lädt …</td></tr>'; return; }
+    if (!t) { b.innerHTML = '<tr><td colspan="4" class="vempty">' + (S.tradesErr ? 'Gerade nicht abrufbar.' : 'Lädt …') + '</td></tr>'; return; }
+    var from = new Date(t.from), same = from.toDateString() === new Date().toDateString();
+    $('trange').textContent = 'Seit ' + (same ? 'heute' : 'gestern') + ', ' + hhmm(from) + ' Uhr. ' +
+      (t.marketUpdated === false ? 'Die neuen Marktwerte sind noch nicht da.' : 'Beginnt ' + (same ? 'morgen' : 'heute') + ' um ' + hhmm(new Date(t.to)) + ' Uhr neu.');
     b.innerHTML = t.managers.map(function (m) {
       var open = !!S.trOpen[m.id] && m.count > 0;
-      var cls = m.balance > 0 ? 'plus' : m.balance < 0 ? 'minus' : '';
-      var row = '<tr class="trow' + (m.count ? ' has' : '') + (open ? ' open' : '') + '" data-tr="' + esc(m.id) + '"><td><span class="tn">' + esc(m.name) + '</span><small>' + m.count + (m.count === 1 ? ' Transfer' : ' Transfers') + '</small></td>' +
-        '<td class="n">' + m.buys + '</td><td class="n">' + m.sells + '</td><td class="' + cls + '">' + (m.count ? mio(m.balance, true) : '–') + '</td></tr>';
+      var row = '<tr class="trow' + (m.count ? ' has' : '') + (open ? ' open' : '') + '" data-tr="' + esc(m.id) + '"><td><span class="tn">' + esc(m.name) + '</span><small>' +
+        (m.count ? m.count + (m.count === 1 ? ' Transfer' : ' Transfers') : 'keine Transfers') + '</small></td>' +
+        '<td class="' + signCls(m.trading) + '">' + (m.count ? mio(m.trading, true) : '–') + '</td>' +
+        '<td class="' + signCls(m.market) + '">' + mio(m.market, true) + '<small>Elf ' + mio(m.eleven, true) + '</small></td>' +
+        '<td class="big ' + signCls(m.total) + '">' + mio(m.total, true) + '</td></tr>';
       if (!open) return row;
       return row + '<tr class="tlist"><td colspan="4"><ul class="tl">' + m.list.map(function (x) {
         var buy = x.kind === 'buy';
-        return '<li><span class="tm">' + hhmm(new Date(x.date)) + '</span><span><b>' + esc(x.player) + '</b> ' + (buy ? 'gekauft' : 'verkauft') +
-          (x.other ? (buy ? ' von ' : ' an ') + esc(x.other) : '') + '</span><span class="' + (buy ? 'minus' : 'plus') + '">' + (buy ? '−' : '+') + money(x.price) + '</span></li>';
+        return '<li><span class="tm">' + hhmm(new Date(x.date)) + '</span><span><b>' + esc(x.player) + '</b><small>' + (buy ? 'gekauft' : 'verkauft') +
+          (x.other ? (buy ? ' von ' : ' an ') + esc(x.other) : '') + ' für ' + money(x.price) + '</small></span>' +
+          '<span class="g ' + signCls(x.gain) + '">' + (x.gain == null ? '' : (x.gain > 0 ? '+' : '') + money(x.gain)) + '</span></li>';
       }).join('') + '</ul></td></tr>';
     }).join('');
   }
@@ -3327,13 +3421,15 @@ body.egg-open{overflow:hidden}
           return copy({ day: 11, players: out });
         }
         if (path === '/api/trades') {
-          return copy({ date: '', managers: managers.map(function (m, k) {
-            var list = [];
-            for (var i = 0; i < (k % 4); i++) list.push({ date: new Date(Date.now() - (i * 95 + 20) * 60000).toISOString(), player: pick(SUR), kind: i % 2 ? 'sell' : 'buy', price: int(5, 30) * 1e6, other: null });
-            var b = list.filter(function (x) { return x.kind === 'buy'; }), s = list.filter(function (x) { return x.kind === 'sell'; });
-            return { id: m.id, name: m.name, count: list.length, buys: b.length, sells: s.length,
-              balance: s.reduce(function (a, x) { return a + x.price; }, 0) - b.reduce(function (a, x) { return a + x.price; }, 0), list: list };
-          }).sort(function (a, b) { return b.count - a.count; }) });
+          var f = new Date(); if (f.getHours() < 22) f.setDate(f.getDate() - 1); f.setHours(22, 0, 0, 0);
+          return copy({ from: f.toISOString(), to: new Date(+f + 864e5).toISOString(), marketUpdated: true, managers: managers.map(function (m, k) {
+            var list = [], tr = 0, mw = int(-30, 45) * 1e5;
+            for (var i = 0; i < (k % 4); i++) {
+              var g = int(-900, 2400) * 1e3; tr += g;
+              list.push({ date: new Date(Date.now() - (i * 95 + 20) * 60000).toISOString(), player: pick(SUR), kind: i % 2 ? 'sell' : 'buy', price: int(5, 30) * 1e6, other: null, gain: g });
+            }
+            return { id: m.id, name: m.name, count: list.length, trading: tr, market: mw, eleven: Math.round(mw * 0.8), total: tr + mw, list: list };
+          }).sort(function (a, b) { return b.total - a.total; }) });
         }
         if (path === '/api/values') {
           return copy({ managers: managers.map(function (m) {
