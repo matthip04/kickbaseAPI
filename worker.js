@@ -710,7 +710,53 @@ async function saveCalibrations(env, data) {
   memo.set('calibrations-mem', { val: data, exp: Infinity });
 }
 
-async function ledger(kb, env, league, uid) {
+async function teamValueAchievements(kb, league, txs, squadIds, E, cal, ach) {
+  if (!txs.length) return;
+  const pids = new Set(txs.map((x) => x.pid));
+  for (const id of squadIds) pids.add(id);
+  const hist = {};
+  await mapLimit([...pids], 6, async (pid) => {
+    hist[pid] = await mvHistoryLong(kb, league, pid).catch(() => null);
+  });
+  const dayOf = (t) => Math.floor((t - 21 * 3600000) / 86400000); // Marktwert-Update gegen 22 Uhr
+  const calT = cal ? Date.parse(cal.at) : null;
+  const timed = E.filter((e) => e.t != null).sort((a, b) => a.t - b.t);
+  const tiers = ACH.teamValue.slice();
+  let extra = 0; // schon vergebene Teamwert-Erfolge
+  for (const x of txs) {
+    if (!tiers.length) break;
+    const t = Date.parse(x.date);
+    // Kontostand direkt nach dem Transfer (ab einer Korrektur von deren Betrag aus)
+    let konto = extra;
+    if (calT != null && t >= calT) {
+      konto += cal.amount;
+      for (const e of timed) if (e.t > calT && e.t <= t && e.cat !== 'start') konto += e.amount;
+    } else {
+      for (const e of timed) if (e.t <= t) konto += e.amount;
+    }
+    if (konto < 0) continue;
+    const day = dayOf(t);
+    let tv = 0;
+    for (const pid of pids) {
+      if (!hist[pid] || !owned(txs, squadIds, pid, t + 1)) continue;
+      tv += mvAt(hist[pid], day);
+    }
+    while (tiers.length && tv >= tiers[0][0]) {
+      const [, name, er] = tiers.shift();
+      ach(t, name, er, false);
+      extra += er;
+    }
+  }
+}
+
+function mvHistoryLong(kb, league, pid) {
+  return cached('mvh365:' + pid, 12 * 3600 * 1000, async () => {
+    const r = await kb.get('/v4/competitions/' + league.cid + '/players/' + encodeURIComponent(pid) + '/marketvalue/365');
+    return (r.it || []).map((x) => [Number(x.dt), Number(x.mv) || 0]).sort((a, b) => a[0] - b[0]);
+  });
+}
+
+async function ledger(kb, env, league, uid, cal) {
   const md = await matchdays(kb, league);
   const groups = mdGroups(md);
   const info = await cached('lo:' + league.id, 3600 * 1000, () => kb.get('/v4/leagues/' + league.id + '/overview'));
@@ -811,9 +857,11 @@ async function ledger(kb, env, league, uid) {
     }
   });
 
-  // Teamwert und Kadergröße kennen wir nur aktuell – Zeitpunkt unbekannt, zählen vor einer Korrektur
-  const tv = num(dash.tv) || 0;
-  for (const [min, name, er] of ACH.teamValue) if (tv >= min) add(null, 'ach', name, er);
+  // Teamwert-Erfolge: Kickbase vergibt sie nur im Moment eines Transfers, und nur wenn der Kontostand
+  // danach nicht im Minus ist ("Besitze eine Mannschaft …"). Geprüft an Matthis echten Vergabezeitpunkten
+  // (Bronze 08.10., Silber 23.10., Gold 20.11., Platin 11.12. – jeweils sekundengenau ein Transfer).
+  // Darum hier: an jedem Transfer Teamwert (Marktwerte von damals) und geschätzten Kontostand prüfen.
+  await teamValueAchievements(kb, league, txs, squadIds, E, cal, ach);
   if (squadIds.size >= ACH.longBench[0]) add(null, 'ach', ACH.longBench[1], ACH.longBench[2]);
 
   return { dash, user, since, start, loginBonus, pointMoney, txs, events: E, wins, now };
@@ -841,8 +889,8 @@ async function managerFile(kb, env, url) {
 
 function managerFileEstimate(kb, env, league, uid) {
   return cached('mf:' + league.id + ':' + uid, 5 * 60000, async () => {
-    const L = await ledger(kb, env, league, uid);
     const cal = (await calibrations(env))[uid] || null;
+    const L = await ledger(kb, env, league, uid, cal);
     const calT = cal ? Date.parse(cal.at) : null;
     // Mit Korrektur: nur Buchungen danach. Ereignisse ohne Zeitpunkt (Teamwert) stecken dann im korrigierten Stand.
     const used = L.events.filter((e) => (calT == null ? true : e.t != null && e.t > calT));
