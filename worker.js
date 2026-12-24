@@ -645,6 +645,54 @@ function transfersOf(kb, league, uid) {
   });
 }
 
+// ---------------------------------------------------------------- Transfers heute (deutsche Zeit)
+function berlinDay(t) {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Berlin', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(t));
+}
+
+async function tradesToday(kb, env) {
+  const league = await getLeague(kb, env);
+  const md = await matchdays(kb, league);
+  const rk = await cached('rk:' + league.id + ':' + num(md.day), 20000, () =>
+    kb.get('/v4/leagues/' + league.id + '/ranking', { dayNumber: num(md.day) }),
+  );
+  const today = berlinDay(Date.now());
+  const managers = await mapLimit(rk.us || [], 3, async (u) => {
+    const uid = String(u.i);
+    // Neueste zuerst: nur so viele Seiten holen, bis ein Transfer von gestern auftaucht
+    const list = await cached('txd:' + league.id + ':' + uid + ':' + today, 60000, async () => {
+      const out = [];
+      for (let start = 0, page = 0; page < 8; page++) {
+        const t = await kb.get('/v4/leagues/' + league.id + '/managers/' + uid + '/transfer', { start });
+        const it = t.it || [];
+        if (!it.length) break;
+        let older = false;
+        for (const x of it) {
+          const ts = Date.parse(x.dt || '');
+          if (!ts) continue;
+          if (berlinDay(ts) !== today) { older = true; continue; }
+          out.push({ date: x.dt, player: String(x.pn || '').trim(), kind: Number(x.tty) === 2 ? 'sell' : 'buy', price: Number(x.trp) || 0, other: x.othnm ? String(x.othnm) : null });
+        }
+        if (older) break;
+        start += it.length;
+      }
+      return out.sort((a, b) => String(b.date).localeCompare(String(a.date)));
+    });
+    const buys = list.filter((x) => x.kind === 'buy'), sells = list.filter((x) => x.kind === 'sell');
+    return {
+      id: uid,
+      name: String(u.n || '').trim(),
+      count: list.length,
+      buys: buys.length,
+      sells: sells.length,
+      balance: sells.reduce((s, x) => s + x.price, 0) - buys.reduce((s, x) => s + x.price, 0),
+      list,
+    };
+  });
+  managers.sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  return { date: today, managers, updatedAt: new Date().toISOString() };
+}
+
 // Pro abgeschlossenem Spieltag: bester Aufstellungsspieler + Tore je Manager, stärkster Spieler der Bundesliga
 function dayHistory(kb, league, day, group) {
   return cached('hd:' + league.id + ':' + day, LONG, async () => {
@@ -1982,6 +2030,8 @@ export default {
           return json(await news(kb, env));
         case '/api/playernews':
           return json(await playerNews(kb, env, url));
+        case '/api/trades':
+          return json(await tradesToday(kb, env));
         case '/api/values': {
           const v = await values(kb, env);
           return json(v || { managers: [], ready: false });
@@ -2165,6 +2215,16 @@ body::before{content:"";position:fixed;inset:0 0 auto;height:env(safe-area-inset
 .vt td.big{font-size:15px;font-weight:800}
 .vt .vempty{text-align:left;color:var(--muted)}
 .vt small{display:block;font-size:11px;font-weight:400;color:var(--muted)}
+.tt td.n{font-family:"Doto",ui-monospace,monospace;font-size:18px;font-weight:800}
+.tt tr.trow{cursor:pointer}
+.tt tr.trow.has .tn::after{content:" ▸";color:var(--muted);font-size:11px}
+.tt tr.trow.has.open .tn::after{content:" ▾"}
+.tt tr.tlist td{padding:0 7px 10px;border-top:0;text-align:left;white-space:normal}
+.tt .tl{list-style:none;margin:0;padding:0;display:grid;gap:4px;font-size:13px}
+.tt .tl li{display:grid;grid-template-columns:44px 1fr auto;gap:8px;align-items:baseline}
+.tt .tl .tm{color:var(--muted);font-variant-numeric:tabular-nums}
+.tt .tl b{font-weight:700}
+.meta .trd{color:var(--ink);font-weight:600}
 
 .ticker li{display:grid;grid-template-columns:38px 30px 1fr auto;align-items:center;gap:8px;padding:12px 0;border-bottom:1px solid var(--line)}
 .ticker li.empty{display:block;color:var(--muted);border:0}
@@ -2265,6 +2325,11 @@ body.egg-open{overflow:hidden}
   </div>
   <div id="tablebox" role="tabpanel" aria-labelledby="tab-table">
     <ol class="managers" id="table"></ol>
+    <section class="values" id="trades" aria-labelledby="trades-h">
+      <h2 id="trades-h">Transfers heute</h2>
+      <div class="vwrap"><table class="vt tt"><thead><tr><th>Manager</th><th>Käufe</th><th>Verkäufe</th><th>Saldo</th></tr></thead><tbody id="tbody"><tr><td colspan="4" class="vempty">Lädt …</td></tr></tbody></table></div>
+      <p class="newsnote">Zählt ab 0 Uhr. Tippe auf einen Manager für seine Transfers von heute. Saldo = Verkäufe − Käufe in Mio. €.</p>
+    </section>
     <section class="values" id="values" aria-labelledby="values-h">
       <h2 id="values-h">Marktwerte, Spieltag zu Spieltag</h2>
       <p class="newsnote" id="vrange"></p>
@@ -2302,7 +2367,7 @@ body.egg-open{overflow:hidden}
     'in': ['↑', 'Eingewechselt'], out: ['↓', 'Ausgewechselt']
   };
   var S = { day: Number(Q.get('day')) || null, ov: null, live: {}, at: {}, openM: {}, openP: {}, shown: {},
-    tab: 'table', sumP: {}, mk: null, mkOpen: {}, mkNews: {}, vals: null, valAt: 0, valBusy: false, news: null, newsAt: 0, newsBusy: false, busy: false, again: false, timer: 0, okAt: null, err: '', gen: 0, init: false };
+    tab: 'table', trades: null, tradesAt: 0, tradesBusy: false, trOpen: {}, sumP: {}, mk: null, mkOpen: {}, mkNews: {}, vals: null, valAt: 0, valBusy: false, news: null, newsAt: 0, newsBusy: false, busy: false, again: false, timer: 0, okAt: null, err: '', gen: 0, init: false };
   var Demo = DEMO ? makeDemo() : null;
 
   function $(id) { return document.getElementById(id); }
@@ -2481,6 +2546,7 @@ body.egg-open{overflow:hidden}
       S.busy = false;
       document.body.classList.remove('busy');
       if (S.again) { S.again = false; refresh(true); return; }
+      loadTrades(!!fresh);
       render(true);
       schedule();
     });
@@ -2660,6 +2726,7 @@ body.egg-open{overflow:hidden}
           (r.season != null ? '<span>Gesamt ' + pts(r.season) + ', Platz ' + r.seasonRank + trend(r) + '</span>' : '') +
           (r.open && current ? '<span class="prog" title="Grobe Schätzung aus Saisonschnitt und Startelf-Chance">Prognose ≈ ' + pts(r.prog) + ' · Kaderschnitt ' + pts(r.avgSum) + '</span>' : '') +
           (r.benchPlayed ? '<span class="benchsum">Bank ' + delta(r.benchPoints) + '</span>' : '') +
+          (tradesOf(r.id) && tradesOf(r.id).count ? '<span class="trd">' + tradesOf(r.id).count + (tradesOf(r.id).count === 1 ? ' Transfer' : ' Transfers') + ' heute</span>' : '') +
           (r.missing ? '<span>' + r.missing + ' laden noch</span>' : '')
         : '<span>Aufstellung nicht sichtbar</span>';
       var head = '<button type="button" class="mrow" data-m="' + esc(r.id) + '" aria-expanded="' + open + '">' +
@@ -2793,6 +2860,37 @@ body.egg-open{overflow:hidden}
       .sort(function (a, b) { return (Math.abs(b.p) - Math.abs(a.p)) || (b.n - a.n); });
   }
 
+  // ---------------------------------------------------------- Transfers heute
+
+  function loadTrades(force) {
+    if (S.tradesBusy || (!force && S.trades && Date.now() - S.tradesAt < 60000)) return;
+    S.tradesBusy = true;
+    api('/api/trades').then(function (r) { S.trades = r; S.tradesAt = Date.now(); },
+      function () { S.tradesAt = Date.now() - 30000; })
+      .then(function () { S.tradesBusy = false; renderTrades(); if (S.ov) render(false); });
+  }
+  function tradesOf(id) {
+    if (!S.trades) return null;
+    for (var i = 0; i < S.trades.managers.length; i++) if (S.trades.managers[i].id === id) return S.trades.managers[i];
+    return null;
+  }
+  function renderTrades() {
+    var t = S.trades, b = $('tbody');
+    if (!t) { b.innerHTML = '<tr><td colspan="4" class="vempty">Lädt …</td></tr>'; return; }
+    b.innerHTML = t.managers.map(function (m) {
+      var open = !!S.trOpen[m.id] && m.count > 0;
+      var cls = m.balance > 0 ? 'plus' : m.balance < 0 ? 'minus' : '';
+      var row = '<tr class="trow' + (m.count ? ' has' : '') + (open ? ' open' : '') + '" data-tr="' + esc(m.id) + '"><td><span class="tn">' + esc(m.name) + '</span><small>' + m.count + (m.count === 1 ? ' Transfer' : ' Transfers') + '</small></td>' +
+        '<td class="n">' + m.buys + '</td><td class="n">' + m.sells + '</td><td class="' + cls + '">' + (m.count ? mio(m.balance, true) : '–') + '</td></tr>';
+      if (!open) return row;
+      return row + '<tr class="tlist"><td colspan="4"><ul class="tl">' + m.list.map(function (x) {
+        var buy = x.kind === 'buy';
+        return '<li><span class="tm">' + hhmm(new Date(x.date)) + '</span><span><b>' + esc(x.player) + '</b> ' + (buy ? 'gekauft' : 'verkauft') +
+          (x.other ? (buy ? ' von ' : ' an ') + esc(x.other) : '') + '</span><span class="' + (buy ? 'minus' : 'plus') + '">' + (buy ? '−' : '+') + money(x.price) + '</span></li>';
+      }).join('') + '</ul></td></tr>';
+    }).join('');
+  }
+
   // ---------------------------------------------------------- Marktwerte (7 Tage)
 
   function mio(n, sign) {
@@ -2881,7 +2979,7 @@ body.egg-open{overflow:hidden}
     $('tab-ticker').setAttribute('aria-selected', String(t === 'ticker'));
     $('tab-news').setAttribute('aria-selected', String(t === 'news'));
     $('tablebox').hidden = t !== 'table';
-    if (t === 'table') loadValues(false);
+    if (t === 'table') { loadValues(false); loadTrades(false); }
     $('ticker').hidden = t !== 'ticker';
     $('newsbox').hidden = t !== 'news';
     if (t === 'news') { renderNews(); loadNews(false); }
@@ -3091,6 +3189,8 @@ body.egg-open{overflow:hidden}
   document.addEventListener('click', function (e) {
     if (e.target.id === 'egg' || (e.target.closest && e.target.closest('#egg-close'))) { closeEgg(); return; }
     if (e.target.id === 'egg-reset') { saveCal(null); return; }
+    var tr = e.target.closest && e.target.closest('tr[data-tr]');
+    if (tr) { S.trOpen[tr.dataset.tr] = !S.trOpen[tr.dataset.tr]; renderTrades(); return; }
     var el = e.target.closest('button');
     if (!el) return;
     if (el.dataset.m) {
@@ -3225,6 +3325,15 @@ body.egg-open{overflow:hidden}
           var out = {};
           String(params.ids || '').split(',').forEach(function (id) { if (live[id]) out[id] = live[id]; });
           return copy({ day: 11, players: out });
+        }
+        if (path === '/api/trades') {
+          return copy({ date: '', managers: managers.map(function (m, k) {
+            var list = [];
+            for (var i = 0; i < (k % 4); i++) list.push({ date: new Date(Date.now() - (i * 95 + 20) * 60000).toISOString(), player: pick(SUR), kind: i % 2 ? 'sell' : 'buy', price: int(5, 30) * 1e6, other: null });
+            var b = list.filter(function (x) { return x.kind === 'buy'; }), s = list.filter(function (x) { return x.kind === 'sell'; });
+            return { id: m.id, name: m.name, count: list.length, buys: b.length, sells: s.length,
+              balance: s.reduce(function (a, x) { return a + x.price; }, 0) - b.reduce(function (a, x) { return a + x.price; }, 0), list: list };
+          }).sort(function (a, b) { return b.count - a.count; }) });
         }
         if (path === '/api/values') {
           return copy({ managers: managers.map(function (m) {
