@@ -822,6 +822,24 @@ async function ledger(kb, env, league, uid) {
 async function managerFile(kb, env, url) {
   const uid = String(url.searchParams.get('id') || '');
   const league = await getLeague(kb, env);
+  const file = await managerFileEstimate(kb, env, league, uid);
+  // Eigener Account (der, mit dem die Seite eingeloggt ist): echten Kontostand direkt von Kickbase
+  const me = await kb.session(false);
+  if (me && me.uid && me.uid === uid) {
+    try {
+      const b = await cached('budget:' + league.id, 60000, () => kb.get('/v4/leagues/' + league.id + '/me/budget'));
+      const real = Number(b.b);
+      if (Number.isFinite(real)) {
+        return { ...file, money: { ...file.money, real, estimate: real, room: real - file.money.maxDebt } };
+      }
+    } catch (e) {
+      console.error('[akte] budget: ' + e.message);
+    }
+  }
+  return file;
+}
+
+function managerFileEstimate(kb, env, league, uid) {
   return cached('mf:' + league.id + ':' + uid, 5 * 60000, async () => {
     const L = await ledger(kb, env, league, uid);
     const cal = (await calibrations(env))[uid] || null;
@@ -2941,10 +2959,11 @@ body.egg-open{overflow:hidden}
     var ach = (f.achievements || []).map(function (a) {
       return '<li><span>' + esc(a.name) + (a.count > 1 ? ' ×' + a.count : '') + '</span><span class="plus">+' + money(a.amount) + '</span></li>';
     }).join('');
+    var real = M.real != null;
     $('egg-body').innerHTML =
-      '<div class="egg-hero"><span class="egg-label">Kontostand, ' + (cal ? 'hochgerechnet' : 'geschätzt') + '</span>' +
+      '<div class="egg-hero"><span class="egg-label">Kontostand, ' + (real ? 'laut Kickbase' : cal ? 'hochgerechnet' : 'geschätzt') + '</span>' +
       '<span class="egg-money' + (M.estimate < 0 ? ' neg' : '') + '">' + money(M.estimate) + '</span></div>' +
-      '<ul class="egg-calc">' +
+      (real ? '' : '<ul class="egg-calc">' +
         (cal ? line('Korrigierter Stand am ' + dmy(cal.at), money(cal.amount))
              : line('Startbudget', money(M.start))) +
         line('Verkäufe (' + f.counts.sells + ')', '+' + money(M.sold), 'plus') +
@@ -2952,16 +2971,17 @@ body.egg-open{overflow:hidden}
         line('Login-Bonus (' + M.loginDays + ' Tage × ' + money(M.loginBonus) + ')', '+' + money(M.login), 'plus') +
         line('Punkteprämie (' + money(M.pointMoney) + ' pro Punkt)', signed(M.points), M.points < 0 ? 'minus' : 'plus') +
         line('Erfolgsprämien', '+' + money(M.achievements), 'plus') +
-      '</ul>' +
+      '</ul>') +
       (M.maxDebt != null ? '<ul class="egg-calc egg-debt">' +
         line('Max. Minus (33 % vom Teamwert)', money(M.maxDebt), 'minus') +
         line('Spielraum für Käufe/Gebote', money(Math.max(0, M.room)), M.room > 0 ? 'plus' : 'minus') +
       '</ul>' : '') +
+      (real ? '<p class="egg-note">Direkt aus dem Kickbase-Konto, aktuell auf den Euro.</p>' :
       '<p class="egg-note">' + (cal ? 'Seit der Korrektur am ' + dmy(cal.at) + ' weitergerechnet. ' : 'Ab Ligastart am ' + dmy(f.since) + ' gerechnet. ') +
         'Annahme: jeden Tag eingeloggt. Erfolge sind aus Aufstellungen, Punkten, Toren und Transfers nachgerechnet.</p>' +
       '<h3>Erfolge' + (cal ? ' seit der Korrektur' : '') + '</h3><ul class="egg-calc">' +
         (ach || '<li><span>Keine</span><span></span></li>') +
-      '</ul>' +
+      '</ul>') +
       '<ul class="egg-calc egg-facts">' +
         line('Platz in der Liga', f.placement || '–') +
         line('Spieltagssiege', f.matchdayWins == null ? '–' : f.matchdayWins) +
